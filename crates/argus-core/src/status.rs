@@ -1656,39 +1656,14 @@ fn changes(
     // check searches every submodule's config for each, so a parent of
     // thousands takes minutes (TODO.md: to remove once gix is fixed)
     let heads_ours = opts.submodules && opts.submodule_content_from_own;
-    let submodules = if heads_ours {
-        gix::status::Submodule::Given {
-            ignore: Ignore::All,
-            check_dirty: false,
-        }
-    } else if opts.submodules {
-        gix::status::Submodule::AsConfigured { check_dirty: true }
-    } else {
-        gix::status::Submodule::Given {
-            ignore: gix::submodule::config::Ignore::All,
-            check_dirty: false,
-        }
-    };
-    let mut platform = repo.status(gix::progress::Discard).map_err(err)?;
-    if let Some(t) = head_tree {
-        platform = platform.head_tree(t.detach());
-    }
-    let mut iter = platform
-        // Per-file, then collapsed below like git does. gix's own collapsing
-        // reports directories holding only ignored files/empty dirs as untracked.
-        .untracked_files(gix::status::UntrackedFiles::Files)
-        .index_worktree_submodules(submodules)
-        .index_worktree_options_mut(|o| o.thread_limit = opts.threads)
-        .into_iter(None)
-        .map_err(err)?;
+    let read = read_changes(repo, opts, head_tree, opts.submodules && !heads_ours)?;
 
     // what's reported of each path, in whatever order: its codes after
     let mut seen: BTreeMap<String, Seen> = BTreeMap::new();
     let mut kinds: HashMap<String, PathKind> = HashMap::new();
     let mut moved = vec![];
     let mut missing = vec![];
-    for item in iter.by_ref() {
-        let item = item.map_err(err)?;
+    for item in read.items {
         match item {
             gix::status::Item::TreeIndex(change) => {
                 use gix::diff::index::ChangeRef as C;
@@ -1771,21 +1746,15 @@ fn changes(
         }
     }
 
-    let mut stale = 0;
-    if let Some(out) = iter.outcome_mut() {
-        if heads_ours {
-            for path in moved_submodules_of(&out.worktree_index, shown, &ignoring_all) {
-                kinds.insert(path.clone(), PathKind::Submodule);
-                moved.push(path.clone());
-                seen.entry(path).or_default().worktree = 'M';
-            }
+    if heads_ours {
+        for path in moved_submodules_of(&read.index, shown, &ignoring_all) {
+            kinds.insert(path.clone(), PathKind::Submodule);
+            moved.push(path.clone());
+            seen.entry(path).or_default().worktree = 'M';
         }
-        stale = out
-            .index_worktree
-            .tracked_file_modification
-            .entries_to_update;
-        crate::trace::amend(|| files_read(out));
     }
+    let stale = read.worktree.tracked_file_modification.entries_to_update;
+    crate::trace::amend(|| files_read(&read.worktree, Some(&read.tree)));
     // path -> (index code, worktree code)
     let mut files: BTreeMap<String, (char, char)> =
         seen.into_iter().map(|(p, s)| (p, s.codes())).collect();
@@ -1837,6 +1806,140 @@ fn changes(
     Ok(c)
 }
 
+/// What the files of a work tree say, read: the changes between HEAD's
+/// tree and the index, and the index and the work tree, as items; the
+/// index they were read against; and what each comparison had to do.
+struct ReadChanges {
+    items: Vec<gix::status::Item>,
+    index: gix::worktree::Index,
+    worktree: gix::status::plumbing::index_as_worktree_with_renames::Outcome,
+    tree: gix::status::tree_index::Outcome,
+}
+
+/// The changes, read with gix's two comparisons called directly, one
+/// after the other on this thread, rather than through its status
+/// iterator: that builds every submodule's path from `.gitmodules` for
+/// each status, though "ignore all" never looks at them, and copies them
+/// for each thread checking files (a parent of 25,000 spent most of a
+/// second freeing those copies), and runs each comparison on a thread of
+/// its own (TODO.md: back to the iterator once gix is fixed). gix checks
+/// submodules itself only for `gix_submodules`, otherwise none: argus
+/// reads their HEADs itself (`moved_submodules_of`).
+fn read_changes(
+    repo: &gix::Repository,
+    opts: StatusOptions,
+    head_tree: Option<gix::Id<'_>>,
+    gix_submodules: bool,
+) -> Result<ReadChanges, StatusError> {
+    let index = repo.index_or_empty().map_err(err)?;
+    let tree_id = match head_tree {
+        Some(t) => t.detach(),
+        None => repo.head_tree_id_or_empty().map_err(err)?.detach(),
+    };
+    let mut items: Vec<gix::status::Item> = vec![];
+    let tree = repo
+        .tree_index_status(
+            &tree_id,
+            &index,
+            None,
+            Default::default(),
+            |change, _, _| {
+                items.push(change.into_owned().into());
+                Ok(gix::diff::index::Action::Continue(()))
+            },
+        )
+        .map_err(err)?;
+    let options = gix::status::index_worktree::Options {
+        // Per-file, then collapsed below like git does. gix's own collapsing
+        // reports directories holding only ignored files/empty dirs as untracked.
+        dirwalk_options: Some(
+            repo.dirwalk_options()
+                .map_err(err)?
+                .emit_untracked(gix::dir::walk::EmissionMode::Matching),
+        ),
+        thread_limit: opts.threads,
+        ..Default::default()
+    };
+    let mut collect = Collect(vec![]);
+    let interrupt = std::sync::atomic::AtomicBool::new(false);
+    let fast = gix::status::plumbing::index_as_worktree::traits::FastEq;
+    let worktree = match gix_submodules {
+        true => {
+            let mode = gix::status::Submodule::AsConfigured { check_dirty: true };
+            let builtin = gix::status::index_worktree::BuiltinSubmoduleStatus::new(
+                repo.clone().into_sync(),
+                mode,
+            )
+            .map_err(err)?;
+            repo.index_worktree_status(
+                &index,
+                None::<&gix::bstr::BStr>,
+                &mut collect,
+                fast,
+                builtin,
+                &mut gix::progress::Discard,
+                &interrupt,
+                options,
+            )
+        }
+        false => repo.index_worktree_status(
+            &index,
+            None::<&gix::bstr::BStr>,
+            &mut collect,
+            fast,
+            NoSubmodules,
+            &mut gix::progress::Discard,
+            &interrupt,
+            options,
+        ),
+    }
+    .map_err(err)?;
+    items.extend(collect.0);
+    Ok(ReadChanges {
+        items,
+        index,
+        worktree,
+        tree,
+    })
+}
+
+/// The index-worktree comparison's entries, as the status iterator gives
+/// them.
+struct Collect(Vec<gix::status::Item>);
+
+impl<'index> gix::status::plumbing::index_as_worktree_with_renames::VisitEntry<'index> for Collect {
+    type ContentChange = <gix::status::plumbing::index_as_worktree::traits::FastEq as gix::status::plumbing::index_as_worktree::traits::CompareBlobs>::Output;
+    type SubmoduleStatus = gix::submodule::Status;
+
+    fn visit_entry(
+        &mut self,
+        entry: gix::status::plumbing::index_as_worktree_with_renames::Entry<
+            'index,
+            Self::ContentChange,
+            Self::SubmoduleStatus,
+        >,
+    ) {
+        self.0.push(gix::status::Item::IndexWorktree(entry.into()));
+    }
+}
+
+/// No submodule checked by gix (what "ignore all" does, without building
+/// every submodule's path first): argus reads their HEADs itself.
+#[derive(Clone)]
+struct NoSubmodules;
+
+impl gix::status::plumbing::index_as_worktree::traits::SubmoduleStatus for NoSubmodules {
+    type Output = gix::submodule::Status;
+
+    fn status(
+        &mut self,
+        _: &gix::index::Entry,
+        _: &gix::bstr::BStr,
+    ) -> gix::Result<Option<Self::Output>> {
+        Ok(None)
+    }
+}
+
 /// What a status had to do, said as its `files` step: the files it read
 /// (the rest it took as unchanged from what the index says of them), of
 /// those the ones that hadn't changed after all, though the index said
@@ -1844,8 +1947,11 @@ fn changes(
 /// for untracked files; and, when it looked for renames, how many pairs
 /// of files it compared, and how many it left uncompared, past the limit
 /// (`diff.renameLimit`), where it compares none.
-fn files_read(out: &gix::status::Outcome) -> String {
-    let tracked = &out.index_worktree.tracked_file_modification;
+fn files_read(
+    worktree: &gix::status::plumbing::index_as_worktree_with_renames::Outcome,
+    tree: Option<&gix::status::tree_index::Outcome>,
+) -> String {
+    let tracked = &worktree.tracked_file_modification;
     let mut said = format!(
         "files: {} tracked, {} read ({}): {} unchanged, {} too new to trust",
         tracked.entries_to_process,
@@ -1854,7 +1960,7 @@ fn files_read(out: &gix::status::Outcome) -> String {
         tracked.entries_to_update,
         tracked.racy_clean,
     );
-    if let Some(walk) = &out.index_worktree.dirwalk {
+    if let Some(walk) = &worktree.dirwalk {
         said += &format!(
             "; {} folders walked, {} entries",
             walk.read_dir_calls, walk.seen_entries
@@ -1871,7 +1977,7 @@ fn files_read(out: &gix::status::Outcome) -> String {
     };
     // (renames among staged changes only: gix looks for unstaged ones
     // only when asked, and argus doesn't ask)
-    let (compared, skipped) = checks(out.tree_index.as_ref().and_then(|t| t.rewrite.as_ref()));
+    let (compared, skipped) = checks(tree.and_then(|t| t.rewrite.as_ref()));
     if compared > 0 {
         said += &format!("; {compared} compared for renames");
     }

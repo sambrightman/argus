@@ -89,6 +89,25 @@ deferred.
     submodules and reads each one's HEAD itself, as git does (4,000:
     3.1s to 0.37s). Once gix is fixed, remove that and go back to
     `Submodule::Given { ignore: Dirty, check_dirty: true }`.
+  - **A status builds every submodule's path, and copies it per thread,
+    even when it ignores them all.** `BuiltinSubmoduleStatus::new`
+    (`gix/src/status/index_worktree.rs`) reads `.gitmodules` and
+    collects and sorts every submodule's path for each status, though
+    with `Ignore::All` its `status()` returns before looking; and as the
+    tracked-file check's per-thread state is cloned for each thread, so
+    is that list (`submodule.clone()` in gix-status's `new_state`). A
+    parent of 25,000 submodules spent 90% of its status in glibc's
+    `free` (`_int_free`, `cfree`), on the threads gix starts for the
+    check: about a second, run alone on a 64-thread machine. Fix there:
+    skip the list for `Ignore::All`, and share it (`Arc<[BString]>`)
+    across threads. Meanwhile argus calls `tree_index_status` and
+    `index_worktree_status` itself (`read_changes` in `status.rs`), with
+    a submodule check of its own that does nothing (`NoSubmodules`),
+    gix's only for `AsConfigured`; which also leaves out the iterator's
+    two producer threads per status. Once fixed, back to
+    `repo.status()`'s iterator. (gix-status still starts two threads per
+    status, the folder walk and the check, even with `thread_limit:
+    Some(1)`: another candidate, to run them on the calling thread then.)
   - **`Submodule::state()` is quadratic too:** for its
     `superproject_configuration` it collects every `submodule` section
     of the config and searches them for its own name
