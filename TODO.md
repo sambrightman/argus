@@ -108,6 +108,12 @@ deferred.
     `repo.status()`'s iterator. (gix-status still starts two threads per
     status, the folder walk and the check, even with `thread_limit:
     Some(1)`: another candidate, to run them on the calling thread then.)
+    Overriding gix's threading at all may be unwise: its choices are
+    tuned for one repo at a time, which is its typical use, and argus
+    reading hundreds at once is the exception. Prefer fixes gix can take
+    (a shared budget, a serial mode under `thread_limit: Some(1)`) over
+    argus working around it, and re-measure `threading_per_repo` when
+    gix changes (DESIGN.md, Concurrency).
   - **`Submodule::state()` is quadratic too:** for its
     `superproject_configuration` it collects every `submodule` section
     of the config and searches them for its own name

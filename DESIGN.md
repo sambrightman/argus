@@ -102,9 +102,26 @@ Two findings:
   slower with 5 and 40% slower with 10, with kernel time tripling. Threads
   beyond the performance cores land on efficiency cores and hold everyone
   up, so the default is the performance-core count (`sysctl` crate, which
-  calls the API, not the command), else half the CPUs. gix starts two threads per repo's status
-  (HEAD vs index, index vs worktree), plus up to one per CPU to check files
-  in large repos; limiting those made no difference on small repos.
+  calls the API, not the command), else half the CPUs.
+- gix sizes its threads for one repo at a time: a status checks a big
+  repo's files on every core (three on macOS, where more only add kernel
+  time to `lstat`), and gix-status starts two threads of its own per
+  status, the folder walk and the file check. Read hundreds at once,
+  those multiply: on a 32-core Linux machine, a scan of about 500 repos
+  took 4.5s, never more than about 10 cores busy; with each status
+  checking its files on one thread, 1.5s. So statuses read side by side
+  take one each (`concurrency.threading_per_repo = "single"`), and a repo
+  read alone keeps gix's choice. argus also calls gix's two comparisons
+  itself rather than through its status iterator, which ran each on a
+  thread of its own and, for a parent of 25,000 submodules, built and
+  copied every submodule's path per thread (TODO.md).
+  Whether to contradict gix at all is open: its defaults are tuned by
+  people who measure, for the common case of one repo; argus's is many,
+  where a shared budget would be the better fix (gix taking the caller's
+  pool, or a thread limit argus can set per call, which it now does). If
+  gix's defaults change, or `adaptive` (threads by repo size) is built,
+  measure `single` against `default` again on many repos and on one big
+  one.
 - Opening a repo was 29% of CPU: mostly reading config files (each
   repo's own `.git/config`, plus the global ones again for every repo),
   then checking the path is a repo and looking up the current directory.
