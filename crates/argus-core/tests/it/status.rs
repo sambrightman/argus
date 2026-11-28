@@ -416,6 +416,53 @@ fn submodules_are_checked_out_where_their_git_is() {
     assert_eq!(st(&r).submodules, Vec::<std::path::PathBuf>::new());
 }
 
+/// Which submodules are checked out is the same however many threads
+/// look: one (read with others, `single`), a few (`adaptive`'s share), or
+/// as many as there are (read alone).
+#[test]
+fn checked_out_submodules_are_the_same_on_any_threads() {
+    let sb = Sandbox::new();
+    let lib = sb.init("lib");
+    let r = sb.init("r");
+    let names: Vec<String> = (0..7).map(|i| format!("vendor/s{i}")).collect();
+    for at in &names {
+        git(
+            &r,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                lib.to_str().unwrap(),
+                at,
+            ],
+        );
+    }
+    commit(&r, "subs");
+    for gone in ["vendor/s1", "vendor/s4", "vendor/s5"] {
+        git(&r, &["submodule", "deinit", "-q", "-f", gone]);
+    }
+    let listed = |threads| {
+        status(
+            &r,
+            StatusOptions {
+                threads,
+                ..StatusOptions::default()
+            },
+        )
+        .unwrap()
+        .submodules
+    };
+    let want: Vec<std::path::PathBuf> = ["s0", "s2", "s3", "s6"]
+        .iter()
+        .map(|n| r.join("vendor").join(n))
+        .collect();
+    for threads in [Some(1), Some(3), None] {
+        assert_eq!(listed(threads), want, "{threads:?}");
+    }
+}
+
 #[test]
 fn worktrees_and_submodules_listed() {
     let sb = Sandbox::new();

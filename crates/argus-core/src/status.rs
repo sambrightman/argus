@@ -874,7 +874,7 @@ pub fn status_of(repo: &gix::Repository, opts: StatusOptions) -> Result<RepoStat
     let (submodules, shown) = crate::trace::timed(
         "submodules",
         |(paths, _): &(Vec<PathBuf>, _)| format!("submodules: {} checked out", paths.len()),
-        || checked_out_submodules(repo),
+        || checked_out_submodules(repo, opts.threads),
     );
     let submodules_shown = match opts.submodules && opts.submodule_content_from_own && !bare {
         true => shown,
@@ -2379,16 +2379,25 @@ fn moved_submodules(repo: &gix::Repository, moved: &[String]) -> Vec<MovedSubmod
 }
 
 /// Each checked-out submodule's work tree, sorted, and of those, where
-/// each is in the parent's and how its changes show.
-fn checked_out_submodules(repo: &gix::Repository) -> (Vec<PathBuf>, Vec<SubmoduleShown>) {
-    let Ok(Some(sms)) = repo.submodules() else {
+/// each is in the parent's and how its changes show. Each one's `.git`
+/// is looked for on up to `threads` threads (`None`: as many as there
+/// are): the status's share, as for its files (a parent of 25,000 spent
+/// most of its status looking, one by one).
+fn checked_out_submodules(
+    repo: &gix::Repository,
+    threads: Option<usize>,
+) -> (Vec<PathBuf>, Vec<SubmoduleShown>) {
+    let (Ok(Some(sms)), Some(work_dir)) = (repo.submodules(), repo.workdir()) else {
         return (vec![], vec![]);
     };
+    // where each is, here (a submodule can't go to another thread); then
+    // which are checked out, on the threads (paths can)
+    let sms: Vec<_> = sms.collect();
+    let relas: Vec<Option<PathBuf>> = sms.iter().map(relative_path).collect();
+    let checked = checked_out_at(work_dir, &relas, threads);
     let mut paths = vec![];
     let mut shown = vec![];
-    // (not `sm.state()`: it searches every submodule's config section for
-    // each, so a parent of thousands took seconds; TODO.md)
-    for sm in sms.filter(|sm| has_checkout(repo, sm)) {
+    for (sm, _) in sms.iter().zip(checked).filter(|(_, c)| *c) {
         let Some(path) = sm.work_dir().ok().flatten() else {
             continue;
         };
@@ -2405,22 +2414,51 @@ fn checked_out_submodules(repo: &gix::Repository) -> (Vec<PathBuf>, Vec<Submodul
     (paths, shown)
 }
 
-/// Whether `sm` is checked out: its folder in the parent's work tree, no
-/// symbolic link on the way, holds its `.git` (as gix's
-/// `State::worktree_checkout`).
-pub(crate) fn has_checkout(repo: &gix::Repository, sm: &gix::Submodule<'_>) -> bool {
+/// Whether each of `relas` (none: not checked out) is checked out below
+/// `work_dir`, looked at on up to `threads` threads, in as many runs.
+fn checked_out_at(work_dir: &Path, relas: &[Option<PathBuf>], threads: Option<usize>) -> Vec<bool> {
+    use rayon::prelude::*;
+    let look = |rela: &Option<PathBuf>| rela.as_deref().is_some_and(|r| checkout_at(work_dir, r));
+    let runs = match threads {
+        Some(n) => n.max(1),
+        None => rayon::current_num_threads(),
+    };
+    // (one run: on this thread, as a loop would; none empty)
+    let run = relas.len().div_ceil(runs).max(1);
+    relas
+        .par_chunks(run)
+        .flat_map_iter(|chunk| chunk.iter().map(look).collect::<Vec<_>>())
+        .collect()
+}
+
+/// Where `sm` is in the parent's work tree, as a path: none if it can't
+/// be said.
+fn relative_path(sm: &gix::Submodule<'_>) -> Option<PathBuf> {
     use gix::bstr::ByteSlice;
+    let rela = sm.path().ok()?;
+    gix::path::from_bstr(rela.as_bstr())
+        .ok()
+        .map(|p| p.into_owned())
+}
+
+/// Whether `sm` is checked out (as gix's `State::worktree_checkout`):
+/// see [`checkout_at`].
+pub(crate) fn has_checkout(repo: &gix::Repository, sm: &gix::Submodule<'_>) -> bool {
+    match (repo.workdir(), relative_path(sm)) {
+        (Some(work_dir), Some(rela)) => checkout_at(work_dir, &rela),
+        _ => false,
+    }
+}
+
+/// Whether the submodule at `rela` in the work tree at `work_dir` is
+/// checked out: its folder, no symbolic link on the way, holds its
+/// `.git`.
+fn checkout_at(work_dir: &Path, rela: &Path) -> bool {
     use std::path::Component;
-    let (Some(work_dir), Ok(rela)) = (repo.workdir(), sm.path()) else {
-        return false;
-    };
-    let Ok(rela) = gix::path::from_bstr(rela.as_bstr()) else {
-        return false;
-    };
     // its `.git` first, one look: most of a parent's thousands aren't
     // checked out, and then the way there needn't be looked at, a look
     // for each folder on it (`exists` follows links: checked below)
-    if !work_dir.join(&rela).join(".git").exists() {
+    if !work_dir.join(rela).join(".git").exists() {
         return false;
     }
     let mut dir = work_dir.to_path_buf();
