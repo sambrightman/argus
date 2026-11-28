@@ -1754,7 +1754,7 @@ fn changes(
         }
     }
     let stale = read.worktree.tracked_file_modification.entries_to_update;
-    crate::trace::amend(|| files_read(&read.worktree, Some(&read.tree)));
+    crate::trace::amend(|| files_read(&read.worktree, read.tree.as_ref()));
     // path -> (index code, worktree code)
     let mut files: BTreeMap<String, (char, char)> =
         seen.into_iter().map(|(p, s)| (p, s.codes())).collect();
@@ -1813,7 +1813,9 @@ struct ReadChanges {
     items: Vec<gix::status::Item>,
     index: gix::worktree::Index,
     worktree: gix::status::plumbing::index_as_worktree_with_renames::Outcome,
-    tree: gix::status::tree_index::Outcome,
+    /// HEAD's tree compared with the index, or `None` where the index's
+    /// tree cache said they're the same.
+    tree: Option<gix::status::tree_index::Outcome>,
 }
 
 /// The changes, read with gix's two comparisons called directly, one
@@ -1837,18 +1839,32 @@ fn read_changes(
         None => repo.head_tree_id_or_empty().map_err(err)?.detach(),
     };
     let mut items: Vec<gix::status::Item> = vec![];
-    let tree = repo
-        .tree_index_status(
-            &tree_id,
-            &index,
-            None,
-            Default::default(),
-            |change, _, _| {
-                items.push(change.into_owned().into());
-                Ok(gix::diff::index::Action::Continue(()))
-            },
-        )
-        .map_err(err)?;
+    // the index's tree cache HEAD's tree, all of it: nothing staged, as
+    // git takes it (it marks the cache invalid as an entry changes), so
+    // no tree read to compare (gix reads them all: TODO.md)
+    let cached = index
+        .tree()
+        .filter(|t| {
+            t.num_entries
+                .is_some_and(|n| n as usize == index.entries().len())
+        })
+        .map(|t| t.id);
+    let tree = match cached == Some(tree_id) {
+        true => None,
+        false => Some(
+            repo.tree_index_status(
+                &tree_id,
+                &index,
+                None,
+                Default::default(),
+                |change, _, _| {
+                    items.push(change.into_owned().into());
+                    Ok(gix::diff::index::Action::Continue(()))
+                },
+            )
+            .map_err(err)?,
+        ),
+    };
     let mut options = gix::status::index_worktree::Options {
         // Per-file, then collapsed below like git does. gix's own collapsing
         // reports directories holding only ignored files/empty dirs as untracked.
@@ -1980,6 +1996,9 @@ fn files_read(
     };
     // (renames among staged changes only: gix looks for unstaged ones
     // only when asked, and argus doesn't ask)
+    if tree.is_none() {
+        said += "; nothing staged (the index's tree cache is HEAD's tree)";
+    }
     let (compared, skipped) = checks(tree.and_then(|t| t.rewrite.as_ref()));
     if compared > 0 {
         said += &format!("; {compared} compared for renames");

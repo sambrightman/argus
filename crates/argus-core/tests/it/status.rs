@@ -1490,12 +1490,46 @@ fn files_said(f: impl FnOnce()) -> Vec<String> {
     got.lock().unwrap().clone()
 }
 
+/// Where the index's tree cache says it's HEAD's tree, all of it, nothing
+/// is staged, and HEAD isn't compared with the index, as git does; where
+/// it doesn't (HEAD moved, or an entry changed since), they're compared.
+#[test]
+fn a_tree_cache_matching_head_says_nothing_is_staged() {
+    let sb = Sandbox::new();
+    let r = sb.init("r");
+    write(&r, "a", "one\n");
+    commit(&r, "a");
+    let skipped = "nothing staged (the index's tree cache is HEAD's tree)";
+    let said = || files_said(|| drop(st(&r)));
+    let lines = said();
+    assert!(lines.iter().all(|l| l.contains(skipped)), "{lines:?}");
+    assert_eq!(st(&r).changes.staged, 0);
+    // HEAD moved back, the index as it was: the cache is the newer tree,
+    // so they're compared, and the change is staged
+    git(&r, &["reset", "-q", "--soft", "HEAD~1"]);
+    let lines = said();
+    assert!(lines.iter().all(|l| !l.contains(skipped)), "{lines:?}");
+    let s = st(&r);
+    assert_eq!(s.changes.entry("a").map(|e| e.index), Some('A'));
+    git(&r, &["reset", "-q", "--soft", "HEAD@{1}"]);
+    // an entry changed (staged): git marks the cache invalid, so compared
+    write(&r, "a", "two\n");
+    git(&r, &["add", "a"]);
+    let lines = said();
+    assert!(lines.iter().all(|l| !l.contains(skipped)), "{lines:?}");
+    assert_eq!(st(&r).changes.entry("a").map(|e| e.index), Some('M'));
+    // committed: the cache is HEAD's tree again
+    commit(&r, "two");
+    assert!(said().iter().all(|l| l.contains(skipped)));
+}
+
 /// The `files` step says what the status read: files whose details on
 /// disk no longer match the index's are read again, those unchanged after
 /// all counted (they stay so until the index is refreshed), as are those
 /// the index can't vouch for, being as new as it; how far the walk for
-/// untracked files went; and, looking for renames, how many pairs of
-/// files were compared, said only when some were.
+/// untracked files went; that nothing is staged, where the index's tree
+/// cache says so; and, looking for renames, how many pairs of files were
+/// compared, said only when some were.
 #[test]
 fn the_files_step_says_what_was_read_to_find_changes() {
     let sb = Sandbox::new();
@@ -1525,12 +1559,12 @@ fn the_files_step_says_what_was_read_to_find_changes() {
     assert_eq!(
         said(),
         [
-            "files: 3 tracked, 0 read (0 bytes): 0 unchanged, 0 too new to trust; 1 folders walked, 4 entries"
+            "files: 3 tracked, 0 read (0 bytes): 0 unchanged, 0 too new to trust; 1 folders walked, 4 entries; nothing staged (the index's tree cache is HEAD's tree)"
         ]
     );
     // a touched: read again, unchanged, and so at every status
     at("a", 2002);
-    let touched = "files: 3 tracked, 1 read (5 bytes): 1 unchanged, 0 too new to trust; 1 folders walked, 4 entries";
+    let touched = "files: 3 tracked, 1 read (5 bytes): 1 unchanged, 0 too new to trust; 1 folders walked, 4 entries; nothing staged (the index's tree cache is HEAD's tree)";
     assert_eq!(said(), [touched]);
     assert_eq!(said(), [touched]);
     // c as the index has it, but newer than the index: read, untrusted
@@ -1539,7 +1573,7 @@ fn the_files_step_says_what_was_read_to_find_changes() {
     assert_eq!(
         said(),
         [
-            "files: 3 tracked, 1 read (2 bytes): 1 unchanged, 1 too new to trust; 1 folders walked, 4 entries"
+            "files: 3 tracked, 1 read (2 bytes): 1 unchanged, 1 too new to trust; 1 folders walked, 4 entries; nothing staged (the index's tree cache is HEAD's tree)"
         ]
     );
     // untracked folders walked
@@ -1549,7 +1583,7 @@ fn the_files_step_says_what_was_read_to_find_changes() {
     assert_eq!(
         said(),
         [
-            "files: 3 tracked, 0 read (0 bytes): 0 unchanged, 0 too new to trust; 3 folders walked, 5 entries"
+            "files: 3 tracked, 0 read (0 bytes): 0 unchanged, 0 too new to trust; 3 folders walked, 5 entries; nothing staged (the index's tree cache is HEAD's tree)"
         ]
     );
     // a renamed and changed, staged: compared with what's gone

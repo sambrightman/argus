@@ -114,6 +114,15 @@ deferred.
     (a shared budget, a serial mode under `thread_limit: Some(1)`) over
     argus working around it, and re-measure `threading_per_repo` when
     gix changes (DESIGN.md, Concurrency).
+  - **HEAD against the index ignores the index's tree cache.**
+    `tree_index_status` builds an index from HEAD's tree, reading every
+    tree object, and compares it all, where git uses the cache (`TREE`)
+    to skip each folder whose cached id matches HEAD's (llvm-project's
+    files step was 536ms in a scan, much of it this). argus skips the
+    comparison when the whole cache is HEAD's tree (`read_changes` in
+    `status.rs`): the usual case, nothing staged. With something staged
+    it still compares everything; gix using the cache folder by folder
+    would cover that too, and then argus's skip can go.
   - **`Submodule::state()` is quadratic too:** for its
     `superproject_configuration` it collects every `submodule` section
     of the config and searches them for its own name
