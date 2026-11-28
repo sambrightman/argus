@@ -386,3 +386,63 @@ fn an_outermost_step_keeps_the_cpu_time_over_it() {
     assert_eq!(cpus, [("files", false), ("scan", true)]);
     assert!(got[1].to_string().contains("cores busy)"), "{}", got[1]);
 }
+
+/// Looking for submodules' checkouts says how many threads it looked on:
+/// the status's share, no more than there are submodules.
+#[test]
+fn looking_for_submodules_says_its_threads() {
+    use argus_core::status::{StatusOptions, status};
+    let sb = Sandbox::new();
+    let lib = sb.init("lib");
+    let r = sb.init("many-subs");
+    for i in 0..4 {
+        let at = format!("s{i}");
+        git(
+            &r,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                lib.to_str().unwrap(),
+                &at,
+            ],
+        );
+    }
+    commit(&r, "subs");
+    let said = |threads| {
+        let got: Arc<Mutex<Vec<String>>> = Arc::default();
+        let into = got.clone();
+        trace::set_sink(Some((
+            argus_core::trace::Form::Each,
+            Arc::new(move |s: Step| {
+                if s.kind == "submodules looked" {
+                    into.lock().unwrap().push(s.what);
+                }
+            }),
+        )));
+        status(
+            &r,
+            StatusOptions {
+                threads,
+                ..StatusOptions::default()
+            },
+        )
+        .unwrap();
+        trace::set_sink(None);
+        let got = got.lock().unwrap().clone();
+        got
+    };
+    let ends = |threads, end: &str| {
+        let got = said(threads);
+        assert!(
+            got.len() == 1 && got[0].ends_with(end),
+            "{threads:?}: {got:?}"
+        );
+    };
+    ends(Some(3), ": 4 on 3 threads");
+    ends(Some(1), ": 4 on 1 thread");
+    // no more than there are to look at
+    ends(Some(9), ": 4 on 4 threads");
+}
