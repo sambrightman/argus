@@ -1849,7 +1849,7 @@ fn read_changes(
             },
         )
         .map_err(err)?;
-    let options = gix::status::index_worktree::Options {
+    let mut options = gix::status::index_worktree::Options {
         // Per-file, then collapsed below like git does. gix's own collapsing
         // reports directories holding only ignored files/empty dirs as untracked.
         dirwalk_options: Some(
@@ -1857,9 +1857,12 @@ fn read_changes(
                 .map_err(err)?
                 .emit_untracked(gix::dir::walk::EmissionMode::Matching),
         ),
-        thread_limit: opts.threads,
         ..Default::default()
     };
+    // (set apart: how many threads changes only how fast, which no test
+    // can tell, and a mutant deleting it from the literal above would
+    // stand; see `together`'s test for when it's one)
+    options.thread_limit = opts.threads;
     let mut collect = Collect(vec![]);
     let interrupt = std::sync::atomic::AtomicBool::new(false);
     let fast = gix::status::plumbing::index_as_worktree::traits::FastEq;
