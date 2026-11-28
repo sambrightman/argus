@@ -17,6 +17,8 @@ Releasing).
 - With `-v`, a scan, the TUI's `startup` and other outermost steps also say the process's CPU time over them and how many cores that kept busy (`scan: 520 repos (CPU 31.2s, 6.3 cores busy)`): whether a run is short of cores or waiting.
 - With `-v`, the TUI's messages start with a `startup` step holding everything until the first scan's rows are in: reading the config and state, the scan, and whatever else ran meanwhile, so none of that time goes unsaid.
 
+- Built with `--features mimalloc` or `--features jemalloc` (`cargo install argus-git --features mimalloc`), argus uses that allocator rather than the system's: on Linux, glibc's can spend much of a scan of many repos freeing memory.
+
 ### Fixed
 
 - Statuses read side by side (a scan, a refresh of many repos) each check their files on one thread, rather than gix taking every core for each big repo: with hundreds of repos at once, they mostly waited on each other. A repo's status read alone still takes them all. `[concurrency] threading_per_repo = "default"` gives each gix's choice again.

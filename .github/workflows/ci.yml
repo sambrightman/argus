@@ -37,6 +37,10 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # the optional allocators still build (one each, and both: mimalloc)
+      - run: cargo clippy -p argus-git --locked --features mimalloc -- -D warnings
+      - run: cargo clippy -p argus-git --locked --features jemalloc -- -D warnings
+      - run: cargo clippy -p argus-git --locked --all-features -- -D warnings
       - run: cargo doc --workspace --no-deps --locked
         env:
           RUSTDOCFLAGS: -D warnings

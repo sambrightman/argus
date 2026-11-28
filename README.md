@@ -29,6 +29,10 @@ cd ~/dev && argus     # TUI over the current directory
 argus root add ~/dev ~/work   # save roots; then `argus` works from anywhere
 ```
 
+On Linux, where glibc's allocator can spend much of a scan of many repos
+freeing memory, a build with another may be quicker: `cargo install
+argus-git --features mimalloc` (or `jemalloc`).
+
 With no roots configured, argus scans the current directory and says so.
 From inside a repo it scans the repo too, from its top (through any
 superprojects, as `git rev-parse --show-superproject-working-tree` finds

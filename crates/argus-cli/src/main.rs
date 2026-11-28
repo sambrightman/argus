@@ -360,6 +360,18 @@ struct Ctx {
     state_path: PathBuf,
 }
 
+// The allocator, if a feature names one (see Cargo.toml): with both,
+// mimalloc.
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+#[cfg(all(feature = "jemalloc", not(feature = "mimalloc")))]
+#[global_allocator]
+static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+// (both: jemalloc's crate built but unused, said to be on purpose)
+#[cfg(all(feature = "jemalloc", feature = "mimalloc"))]
+use tikv_jemallocator as _;
+
 fn main() {
     // When the shell asks for completions (`COMPLETE=<shell>`), answer and
     // exit.
