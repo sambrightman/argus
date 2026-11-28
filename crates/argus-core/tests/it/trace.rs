@@ -431,8 +431,7 @@ fn looking_for_submodules_says_its_threads() {
         )
         .unwrap();
         trace::set_sink(None);
-        let got = got.lock().unwrap().clone();
-        got
+        got.lock().unwrap().clone()
     };
     let ends = |threads, end: &str| {
         let got = said(threads);
