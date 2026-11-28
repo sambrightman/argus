@@ -2289,6 +2289,12 @@ pub(crate) fn has_checkout(repo: &gix::Repository, sm: &gix::Submodule<'_>) -> b
     let Ok(rela) = gix::path::from_bstr(rela.as_bstr()) else {
         return false;
     };
+    // its `.git` first, one look: most of a parent's thousands aren't
+    // checked out, and then the way there needn't be looked at, a look
+    // for each folder on it (`exists` follows links: checked below)
+    if !work_dir.join(&rela).join(".git").exists() {
+        return false;
+    }
     let mut dir = work_dir.to_path_buf();
     for c in rela.components() {
         let Component::Normal(name) = c else {
@@ -2303,7 +2309,7 @@ pub(crate) fn has_checkout(repo: &gix::Repository, sm: &gix::Submodule<'_>) -> b
             return false;
         }
     }
-    dir.join(".git").exists()
+    true
 }
 
 fn mtime(p: &Path) -> Option<Timestamp> {
