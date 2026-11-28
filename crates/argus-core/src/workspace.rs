@@ -196,15 +196,22 @@ impl StatusReader {
         .map_err(|e| e.to_string())
     }
 
-    /// Reading `n` statuses side by side: each takes one thread for its
-    /// files, rather than every core, the statuses being parallel already
-    /// (with them all, a scan waited on its own threads); unless
-    /// `concurrency.threading_per_repo` says gix's default.
-    pub fn together(mut self, n: usize) -> Self {
-        if n > 1 && self.together == crate::config::RepoThreads::Single {
-            self.opts.threads = Some(1);
-        }
-        self
+    /// The status of `path`, its files checked on `threads` (`None`: as
+    /// many as gix likes): see [`plan`].
+    pub fn read_on(&self, path: &Path, threads: Option<usize>) -> Result<RepoStatus, String> {
+        // (by assignment: how many threads changes only how fast, which no
+        // test can tell, so a mutant deleting a field from a literal would
+        // stand)
+        let mut reader = self.clone();
+        reader.opts.threads = threads;
+        reader.read(path)
+    }
+
+    /// The order to read `paths`' statuses in, side by side `jobs` at a
+    /// time, and the threads each takes for its files (see [`plan`]), as
+    /// `concurrency.threading_per_repo` says.
+    pub fn plan(&self, paths: &[&Path], jobs: usize) -> Vec<(usize, Option<usize>)> {
+        plan(paths, self.together, jobs)
     }
 
     /// Every branch of a repo, checked (see [`status::branches_of`]), for
@@ -1215,6 +1222,61 @@ fn exclusive(c: &Config, m: Tag, on: bool) -> Vec<(Tag, bool)> {
 
 /// Run `f` on a pool of `n` threads, so its parallel iterators use at most
 /// that many (on the current thread if the pool can't be made).
+/// The order to read `paths`' statuses in, side by side `jobs` at a time,
+/// and how many threads each takes for its files (`None`: as many as gix
+/// likes), as `mode` says. One read alone: gix's choice. Several:
+/// `Single`, one each, in order; `Default`, gix's choice each, in order;
+/// `Adaptive`, the biggest (by index) first, each with threads in
+/// proportion to its share of all the indexes, from one up to `jobs`.
+pub fn plan(
+    paths: &[&Path],
+    mode: crate::config::RepoThreads,
+    jobs: usize,
+) -> Vec<(usize, Option<usize>)> {
+    use crate::config::RepoThreads;
+    let in_order = |threads| (0..paths.len()).map(|i| (i, threads)).collect();
+    if paths.len() < 2 {
+        return in_order(None);
+    }
+    match mode {
+        RepoThreads::Single => in_order(Some(1)),
+        RepoThreads::Default => in_order(None),
+        RepoThreads::Adaptive => {
+            let sizes: Vec<u64> = paths.iter().map(|p| index_bytes(p)).collect();
+            let total = sizes.iter().sum::<u64>().max(1) as f64;
+            let jobs = jobs.max(1);
+            let mut order: Vec<usize> = (0..paths.len()).collect();
+            // (stable: the same size, in the order given)
+            order.sort_by_key(|&i| std::cmp::Reverse(sizes[i]));
+            order
+                .into_iter()
+                .map(|i| {
+                    let share = sizes[i] as f64 / total * jobs as f64;
+                    (i, Some((share.round() as usize).clamp(1, jobs)))
+                })
+                .collect()
+        }
+    }
+}
+
+/// The size of the index of the repo at `path`, for how big it is (its
+/// entries, in effect): 0 if there's none (bare) or it can't be found.
+/// Found through `.git`, a folder or a file naming one (a submodule's, a
+/// linked worktree's).
+fn index_bytes(path: &Path) -> u64 {
+    let dot_git = path.join(".git");
+    let git_dir = match std::fs::read_to_string(&dot_git) {
+        Ok(text) => match text.strip_prefix("gitdir:") {
+            Some(dir) => path.join(dir.trim()),
+            None => return 0,
+        },
+        // a folder (or none: a bare repo is its own)
+        Err(_) if dot_git.is_dir() => dot_git,
+        Err(_) => path.to_path_buf(),
+    };
+    std::fs::metadata(git_dir.join("index")).map_or(0, |m| m.len())
+}
+
 pub fn in_pool<R: Send>(n: usize, f: impl FnOnce() -> R + Send) -> R {
     // (on the pool's thread, still in the caller's step)
     let here = crate::trace::within();
@@ -1231,14 +1293,19 @@ impl Workspace {
         paths: impl Iterator<Item = &'a Path>,
     ) -> Vec<Result<RepoStatus, String>> {
         let paths: Vec<&Path> = paths.collect();
-        let reader = self.status_reader().together(paths.len());
-        in_pool(self.config.disk_jobs(), || {
+        let reader = self.status_reader();
+        let jobs = self.config.disk_jobs();
+        let plan = reader.plan(&paths, jobs);
+        let mut read: Vec<(usize, Result<RepoStatus, String>)> = in_pool(jobs, || {
             let here = crate::trace::within();
-            paths
-                .par_iter()
-                .map(|p| here.run(|| reader.read(p)))
+            // (handed out in the plan's order, as threads come free)
+            plan.into_iter()
+                .par_bridge()
+                .map(|(i, threads)| (i, here.run(|| reader.read_on(paths[i], threads))))
                 .collect()
-        })
+        });
+        read.sort_by_key(|(i, _)| *i);
+        read.into_iter().map(|(_, r)| r).collect()
     }
 }
 
@@ -1251,12 +1318,57 @@ mod tests {
     /// to gix's default, all take what gix likes.
     #[test]
     fn statuses_read_together_take_a_thread_each() {
+        let p = [Path::new("/a"), Path::new("/b")];
         let ws = Workspace::new(Config::default(), State::default()).unwrap();
-        assert_eq!(ws.status_reader().opts.threads, None);
-        assert_eq!(ws.status_reader().together(1).opts.threads, None);
-        assert_eq!(ws.status_reader().together(2).opts.threads, Some(1));
+        assert_eq!(ws.status_reader().plan(&p, 4), [(0, Some(1)), (1, Some(1))]);
+        assert_eq!(ws.status_reader().plan(&p[..1], 4), [(0, None)]);
         let config = Config::parse("[concurrency]\nthreading_per_repo = 'default'").unwrap();
         let ws = Workspace::new(config, State::default()).unwrap();
-        assert_eq!(ws.status_reader().together(2).opts.threads, None);
+        assert_eq!(ws.status_reader().plan(&p, 4), [(0, None), (1, None)]);
+    }
+
+    /// Adaptive: the biggest first (by index), each with threads in
+    /// proportion to its share of them all, from one up to the jobs; one
+    /// with no index found counts as the smallest.
+    #[test]
+    fn adaptive_reads_the_biggest_first_with_threads_by_share() {
+        use crate::config::RepoThreads::Adaptive;
+        let dir = tempfile::tempdir().unwrap();
+        let repo = |name: &str, bytes: usize| {
+            let p = dir.path().join(name);
+            std::fs::create_dir_all(p.join(".git")).unwrap();
+            std::fs::write(p.join(".git/index"), vec![0u8; bytes]).unwrap();
+            p
+        };
+        let (small, big, mid) = (repo("small", 100), repo("big", 6000), repo("mid", 1900));
+        // a worktree's .git a file naming its folder elsewhere
+        let wt = dir.path().join("wt");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(
+            wt.join(".git"),
+            format!("gitdir: {}\n", mid.join(".git").display()),
+        )
+        .unwrap();
+        let none = dir.path().join("none");
+        std::fs::create_dir_all(&none).unwrap();
+        let paths = [
+            small.as_path(),
+            big.as_path(),
+            mid.as_path(),
+            none.as_path(),
+        ];
+        // shares of 8000 bytes across 4 jobs: big 3, mid 1, small 1
+        assert_eq!(
+            plan(&paths, Adaptive, 4),
+            [(1, Some(3)), (2, Some(1)), (0, Some(1)), (3, Some(1))]
+        );
+        assert_eq!(index_bytes(&wt), 1900, "through the worktree's .git file");
+        // one alone: gix's choice
+        assert_eq!(plan(&paths[1..2], Adaptive, 4), [(0, None)]);
+        // all of it in one: up to the jobs, no more
+        assert_eq!(
+            plan(&[big.as_path(), none.as_path()], Adaptive, 4)[0],
+            (0, Some(4))
+        );
     }
 }

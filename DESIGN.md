@@ -111,7 +111,17 @@ Two findings:
   took 4.5s, never more than about 10 cores busy; with each status
   checking its files on one thread, 1.5s. So statuses read side by side
   take one each (`concurrency.threading_per_repo = "single"`), and a repo
-  read alone keeps gix's choice. argus also calls gix's two comparisons
+  read alone keeps gix's choice. `adaptive` is for a batch whose slowest
+  repo is a big one: the biggest (by index size, one stat) start first,
+  handed out in that order as threads come free, each with threads in
+  proportion to its share of all the indexes, so the big one doesn't
+  finish last alone on one thread. Measured on llvm-project, its files
+  take 536ms on one thread in a scan and 361ms alone with every core:
+  the folder walk and the HEAD comparison run on one thread whatever the
+  limit, so the gain is that part of a repo, not all of it. With
+  `default`, the biggest repo's files got quicker but every other step
+  slower (feedstocks: files 87ms to 51ms, submodules over 500ms), all
+  repos taking every core. argus also calls gix's two comparisons
   itself rather than through its status iterator, which ran each on a
   thread of its own and, for a parent of 25,000 submodules, built and
   copied every submodule's path per thread (TODO.md).

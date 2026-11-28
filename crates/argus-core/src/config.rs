@@ -416,6 +416,11 @@ pub enum RepoThreads {
     /// repos read side by side, that's for each of them: threads times
     /// `disk`.
     Default,
+    /// By size: the biggest repos read first, each with threads in
+    /// proportion to its share of all the repos' files (its index's), up
+    /// to `disk`; most get one. For a batch whose slowest repo is big, so
+    /// it isn't left last on one thread with the rest done.
+    Adaptive,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
@@ -1228,8 +1233,10 @@ mod tests {
         assert_eq!(c.concurrency.threading_per_repo, RepoThreads::Default);
         let c = Config::parse("[concurrency]\nthreading_per_repo = 'single'").unwrap();
         assert_eq!(c.concurrency.threading_per_repo, RepoThreads::Single);
+        let c = Config::parse("[concurrency]\nthreading_per_repo = 'adaptive'").unwrap();
+        assert_eq!(c.concurrency.threading_per_repo, RepoThreads::Adaptive);
         // inverse: what isn't one of them is refused
-        assert!(Config::parse("[concurrency]\nthreading_per_repo = 'adaptive'").is_err());
+        assert!(Config::parse("[concurrency]\nthreading_per_repo = 'many'").is_err());
     }
 
     #[test]

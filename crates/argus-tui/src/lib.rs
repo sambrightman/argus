@@ -565,7 +565,7 @@ impl Runtime {
             }
             Effect::Refresh(paths) => {
                 let n = app.ws.config.disk_jobs();
-                let reader = app.ws.status_reader().together(paths.len());
+                let reader = app.ws.status_reader();
                 self.spawn(move |tx| {
                     let what = match &paths[..] {
                         [one] => format!("refresh {}", argus_core::paths::contract_tilde(one)),
@@ -578,9 +578,14 @@ impl Runtime {
                             argus_core::workspace::in_pool(n, || {
                                 use rayon::prelude::*;
                                 let here = argus_core::trace::within();
-                                paths.into_par_iter().for_each(|p| {
-                                    let r = here.run(|| reader.read(&p));
-                                    let _ = tx.send(Msg::Status(p, Box::new(r)));
+                                let given: Vec<&std::path::Path> =
+                                    paths.iter().map(|p| p.as_path()).collect();
+                                // (in the plan's order, as threads come free)
+                                let plan = reader.plan(&given, n);
+                                plan.into_iter().par_bridge().for_each(|(i, threads)| {
+                                    let p = &paths[i];
+                                    let r = here.run(|| reader.read_on(p, threads));
+                                    let _ = tx.send(Msg::Status(p.clone(), Box::new(r)));
                                 });
                             })
                         },

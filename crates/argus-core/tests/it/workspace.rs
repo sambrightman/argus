@@ -1697,6 +1697,39 @@ fn an_owner_can_be_tagged_as_a_whole() {
     assert_eq!(w.owner_tagged(at(&w, "local"), Tag::Label(0)), None);
 }
 
+/// Read adaptively (the biggest first, threads by share), a scan finds
+/// what it does read one thread each: each repo's status, in its place.
+#[test]
+fn an_adaptive_scan_finds_what_a_single_one_does() {
+    let sb = Sandbox::new();
+    for (n, files) in [("a", 1), ("big", 40), ("c", 3)] {
+        let r = sb.init(&format!("dev/{n}"));
+        for i in 0..files {
+            write(&r, &format!("f{i}"), "x\n");
+        }
+        commit(&r, "files");
+        write(&r, "changed", "y\n");
+    }
+    let seen = |w: &Workspace| -> Vec<(String, usize)> {
+        w.entries
+            .iter()
+            .map(|e| {
+                (
+                    e.display_name(),
+                    e.status().map_or(0, |s| s.changes.untracked),
+                )
+            })
+            .collect()
+    };
+    let single = ws(&sb, "");
+    let adaptive = ws(
+        &sb,
+        "[concurrency]\nthreading_per_repo = 'adaptive'\ndisk = 2",
+    );
+    assert_eq!(seen(&adaptive), seen(&single));
+    assert_eq!(seen(&adaptive).len(), 3);
+}
+
 /// Several gone at once, read together (a refresh of everything), leave
 /// together: each of them, none of the others, though one is named twice.
 #[test]
