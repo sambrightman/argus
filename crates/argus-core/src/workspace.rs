@@ -1260,9 +1260,9 @@ pub fn plan(
 }
 
 /// The size of the index of the repo at `path`, for how big it is (its
-/// entries, in effect): 0 if there's none (bare) or it can't be found.
-/// Found through `.git`, a folder or a file naming one (a submodule's, a
-/// linked worktree's).
+/// entries, in effect): 0 if it can't be found, as for a bare repo (no
+/// files to check, so none to size). Found through `.git`, a folder or a
+/// file naming one (a submodule's, a linked worktree's).
 fn index_bytes(path: &Path) -> u64 {
     let dot_git = path.join(".git");
     let git_dir = match std::fs::read_to_string(&dot_git) {
@@ -1270,9 +1270,8 @@ fn index_bytes(path: &Path) -> u64 {
             Some(dir) => path.join(dir.trim()),
             None => return 0,
         },
-        // a folder (or none: a bare repo is its own)
-        Err(_) if dot_git.is_dir() => dot_git,
-        Err(_) => path.to_path_buf(),
+        // a folder, or none
+        Err(_) => dot_git,
     };
     std::fs::metadata(git_dir.join("index")).map_or(0, |m| m.len())
 }
