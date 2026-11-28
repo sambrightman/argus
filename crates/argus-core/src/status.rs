@@ -2387,14 +2387,41 @@ fn checked_out_submodules(
     repo: &gix::Repository,
     threads: Option<usize>,
 ) -> (Vec<PathBuf>, Vec<SubmoduleShown>) {
-    let (Ok(Some(sms)), Some(work_dir)) = (repo.submodules(), repo.workdir()) else {
+    let Some(work_dir) = repo.workdir() else {
         return (vec![], vec![]);
     };
-    // where each is, here (a submodule can't go to another thread); then
-    // which are checked out, on the threads (paths can)
-    let sms: Vec<_> = sms.collect();
+    // where each is, here (a submodule can't go to another thread), as
+    // `.gitmodules` says (read in this step: most of it, for thousands);
+    // then which are checked out, on the threads (paths can): each a
+    // step, to tell reading from looking
+    let read = std::time::Instant::now();
+    let sms: Vec<_> = match repo.submodules() {
+        Ok(Some(sms)) => sms.collect(),
+        _ => vec![],
+    };
+    if sms.is_empty() {
+        return (vec![], vec![]);
+    }
     let relas: Vec<Option<PathBuf>> = sms.iter().map(relative_path).collect();
-    let checked = checked_out_at(work_dir, &relas, threads);
+    // (timed by hand: said only for a repo that has submodules)
+    let at = crate::paths::contract_tilde(work_dir);
+    crate::trace::took(
+        "submodules listed",
+        || format!("submodules listed in {at}: {}", sms.len()),
+        read.elapsed(),
+    );
+    let checked = crate::trace::timed(
+        "submodules looked",
+        |checked: &Vec<bool>| {
+            let runs = runs_for(threads).min(checked.len().max(1));
+            format!(
+                "submodules looked at in {at}: {} on {runs} {}",
+                checked.len(),
+                crate::plural(runs, "thread", "threads")
+            )
+        },
+        || checked_out_at(work_dir, &relas, threads),
+    );
     let mut paths = vec![];
     let mut shown = vec![];
     for (sm, _) in sms.iter().zip(checked).filter(|(_, c)| *c) {
@@ -2419,16 +2446,21 @@ fn checked_out_submodules(
 fn checked_out_at(work_dir: &Path, relas: &[Option<PathBuf>], threads: Option<usize>) -> Vec<bool> {
     use rayon::prelude::*;
     let look = |rela: &Option<PathBuf>| rela.as_deref().is_some_and(|r| checkout_at(work_dir, r));
-    let runs = match threads {
-        Some(n) => n.max(1),
-        None => rayon::current_num_threads(),
-    };
+    let runs = runs_for(threads);
     // (one run: on this thread, as a loop would; none empty)
     let run = relas.len().div_ceil(runs).max(1);
     relas
         .par_chunks(run)
         .flat_map_iter(|chunk| chunk.iter().map(look).collect::<Vec<_>>())
         .collect()
+}
+
+/// How many runs to look on, for `threads` (`None`: as many as there are).
+fn runs_for(threads: Option<usize>) -> usize {
+    match threads {
+        Some(n) => n.max(1),
+        None => rayon::current_num_threads(),
+    }
 }
 
 /// Where `sm` is in the parent's work tree, as a path: none if it can't

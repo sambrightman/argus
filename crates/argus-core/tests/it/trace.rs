@@ -257,6 +257,20 @@ fn a_status_says_its_submodules_looked_up() {
         panic!("a submodules part in {status:#?}");
     };
     assert_eq!(part.what, "submodules: 1 checked out", "{part:?}");
+    // in it, reading .gitmodules and looking at each, each said with its
+    // repo (read side by side, as -v says them, repos' lines mix)
+    let [listed, looked] = &part.steps[..] else {
+        panic!("listed and looked in {part:#?}");
+    };
+    assert!(
+        listed.what.starts_with("submodules listed in ") && listed.what.ends_with(": 1"),
+        "{listed:?}"
+    );
+    assert!(
+        looked.what.starts_with("submodules looked at in ")
+            && looked.what.ends_with(": 1 on 1 thread"),
+        "{looked:?}"
+    );
 }
 
 /// A step begun holds the steps taken until it ends, said as it was
