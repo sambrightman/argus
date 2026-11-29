@@ -1754,7 +1754,17 @@ fn changes(
         }
     }
     let stale = read.worktree.tracked_file_modification.entries_to_update;
-    crate::trace::amend(|| files_read(&read.worktree, read.tree.as_ref()));
+    crate::trace::amend(|| {
+        // (as gix works it out for the check: by the limit and the
+        // entries, so that's said rather than the limit)
+        let (_, _, threads) = gix::parallel::optimize_chunk_size_and_thread_limit(
+            500,
+            Some(read.index.entries().len()),
+            opts.threads,
+            None,
+        );
+        files_read(&read.worktree, read.tree.as_ref(), threads)
+    });
     // path -> (index code, worktree code)
     let mut files: BTreeMap<String, (char, char)> =
         seen.into_iter().map(|(p, s)| (p, s.codes())).collect();
@@ -1965,15 +1975,18 @@ impl gix::status::plumbing::index_as_worktree::traits::SubmoduleStatus for NoSub
 /// they might have (stale: see [`Changes::stale`]), and how far it walked
 /// for untracked files; and, when it looked for renames, how many pairs
 /// of files it compared, and how many it left uncompared, past the limit
-/// (`diff.renameLimit`), where it compares none.
+/// (`diff.renameLimit`), where it compares none. Also on how many
+/// `threads` the files were checked.
 fn files_read(
     worktree: &gix::status::plumbing::index_as_worktree_with_renames::Outcome,
     tree: Option<&gix::status::tree_index::Outcome>,
+    threads: usize,
 ) -> String {
     let tracked = &worktree.tracked_file_modification;
     let mut said = format!(
-        "files: {} tracked, {} read ({}): {} unchanged, {} too new to trust",
+        "files: {} tracked on {threads} {}, {} read ({}): {} unchanged, {} too new to trust",
         tracked.entries_to_process,
+        crate::plural(threads, "thread", "threads"),
         tracked.worktree_files_read,
         size(tracked.worktree_bytes),
         tracked.entries_to_update,

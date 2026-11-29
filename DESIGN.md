@@ -110,12 +110,15 @@ Two findings:
   those multiply: on a 32-core Linux machine, a scan of about 500 repos
   took 4.5s, never more than about 10 cores busy; with each status
   checking its files on one thread, 1.5s. So statuses read side by side
-  take one each (`concurrency.threading_per_repo = "single"`), and a repo
-  read alone keeps gix's choice. `adaptive` is for a batch whose slowest
-  repo is a big one: the biggest (by index size, one stat) start first,
-  handed out in that order as threads come free, each with threads in
-  proportion to its share of all the indexes, so the big one doesn't
-  finish last alone on one thread. Measured on llvm-project, its files
+  don't take gix's choice (`concurrency.threading_per_repo`), and a repo
+  read alone keeps it. The default, `adaptive`, is for a batch whose
+  slowest repo is a big one: the biggest (by index size, one stat) start
+  first, handed out in that order as threads come free, each with
+  threads in proportion to its share of all the indexes, so the big one
+  doesn't finish last alone on one thread; most get one. On that
+  machine, 1.2s with `single` (one each) to 0.9s. `-v` says each
+  status's threads in its `files` step, as gix works them out from the
+  limit and the entries. Measured on llvm-project, its files
   take 536ms on one thread in a scan and 361ms alone with every core:
   the folder walk and the HEAD comparison run on one thread whatever the
   limit, so the gain is that part of a repo, not all of it. With

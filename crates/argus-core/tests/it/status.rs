@@ -1642,13 +1642,19 @@ fn a_tree_cache_matching_head_says_nothing_is_staged() {
     let skipped = "nothing staged (the index's tree cache is HEAD's tree)";
     let said = || files_said(|| drop(st(&r)));
     let lines = said();
-    assert!(lines.iter().all(|l| l.contains(skipped)), "{lines:?}");
+    assert!(
+        !lines.is_empty() && lines.iter().all(|l| l.contains(skipped)),
+        "{lines:?}"
+    );
     assert_eq!(st(&r).changes.staged, 0);
     // HEAD moved back, the index as it was: the cache is the newer tree,
     // so they're compared, and the change is staged
     git(&r, &["reset", "-q", "--soft", "HEAD~1"]);
     let lines = said();
-    assert!(lines.iter().all(|l| !l.contains(skipped)), "{lines:?}");
+    assert!(
+        !lines.is_empty() && lines.iter().all(|l| !l.contains(skipped)),
+        "{lines:?}"
+    );
     let s = st(&r);
     assert_eq!(s.changes.entry("a").map(|e| e.index), Some('A'));
     git(&r, &["reset", "-q", "--soft", "HEAD@{1}"]);
@@ -1656,7 +1662,10 @@ fn a_tree_cache_matching_head_says_nothing_is_staged() {
     write(&r, "a", "two\n");
     git(&r, &["add", "a"]);
     let lines = said();
-    assert!(lines.iter().all(|l| !l.contains(skipped)), "{lines:?}");
+    assert!(
+        !lines.is_empty() && lines.iter().all(|l| !l.contains(skipped)),
+        "{lines:?}"
+    );
     assert_eq!(st(&r).changes.entry("a").map(|e| e.index), Some('M'));
     // committed: the cache is HEAD's tree again
     commit(&r, "two");
@@ -1695,16 +1704,29 @@ fn the_files_step_says_what_was_read_to_find_changes() {
         at(f, 2001);
     }
     git(&r, &["update-index", "-q", "--refresh"]);
-    let said = || files_said(|| drop(st(&r)));
+    // with no limit, on as many threads as gix works out for 3 files
+    // (depending on the cores); here, on one
+    let threads = gix::parallel::optimize_chunk_size_and_thread_limit(500, Some(3), None, None).2;
+    let on = format!(
+        "files: 3 tracked on {threads} {},",
+        if threads == 1 { "thread" } else { "threads" }
+    );
+    let free = files_said(|| drop(st(&r)));
+    assert!(free[0].starts_with(&on), "{free:?}, not {on}");
+    let one = StatusOptions {
+        threads: Some(1),
+        ..StatusOptions::default()
+    };
+    let said = || files_said(|| drop(status(&r, one).unwrap()));
     assert_eq!(
         said(),
         [
-            "files: 3 tracked, 0 read (0 bytes): 0 unchanged, 0 too new to trust; 1 folders walked, 4 entries; nothing staged (the index's tree cache is HEAD's tree)"
+            "files: 3 tracked on 1 thread, 0 read (0 bytes): 0 unchanged, 0 too new to trust; 1 folders walked, 4 entries; nothing staged (the index's tree cache is HEAD's tree)"
         ]
     );
     // a touched: read again, unchanged, and so at every status
     at("a", 2002);
-    let touched = "files: 3 tracked, 1 read (5 bytes): 1 unchanged, 0 too new to trust; 1 folders walked, 4 entries; nothing staged (the index's tree cache is HEAD's tree)";
+    let touched = "files: 3 tracked on 1 thread, 1 read (5 bytes): 1 unchanged, 0 too new to trust; 1 folders walked, 4 entries; nothing staged (the index's tree cache is HEAD's tree)";
     assert_eq!(said(), [touched]);
     assert_eq!(said(), [touched]);
     // c as the index has it, but newer than the index: read, untrusted
@@ -1713,7 +1735,7 @@ fn the_files_step_says_what_was_read_to_find_changes() {
     assert_eq!(
         said(),
         [
-            "files: 3 tracked, 1 read (2 bytes): 1 unchanged, 1 too new to trust; 1 folders walked, 4 entries; nothing staged (the index's tree cache is HEAD's tree)"
+            "files: 3 tracked on 1 thread, 1 read (2 bytes): 1 unchanged, 1 too new to trust; 1 folders walked, 4 entries; nothing staged (the index's tree cache is HEAD's tree)"
         ]
     );
     // untracked folders walked
@@ -1723,7 +1745,7 @@ fn the_files_step_says_what_was_read_to_find_changes() {
     assert_eq!(
         said(),
         [
-            "files: 3 tracked, 0 read (0 bytes): 0 unchanged, 0 too new to trust; 3 folders walked, 5 entries; nothing staged (the index's tree cache is HEAD's tree)"
+            "files: 3 tracked on 1 thread, 0 read (0 bytes): 0 unchanged, 0 too new to trust; 3 folders walked, 5 entries; nothing staged (the index's tree cache is HEAD's tree)"
         ]
     );
     // a renamed and changed, staged: compared with what's gone

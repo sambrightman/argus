@@ -88,6 +88,9 @@ behind = ["my-org/big"]          # also no_remote, no_upstream, unpushed_branche
 [concurrency]                    # 0: automatic
 disk = 0                         # threads for discovery and status
 network = 0                      # fetches, pulls, pushes, clones at once
+threading_per_repo = "adaptive"  # threads each status checks files on, read with
+                                 # others: by repo size (big ones first), "single"
+                                 # (one each), or "default" (gix's, every core each)
 
 [[track]]                        # keep a whole org cloned and pulled
 owner = "my-org"

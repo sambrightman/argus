@@ -410,7 +410,6 @@ pub struct Concurrency {
 pub enum RepoThreads {
     /// One each: the statuses run side by side already, and more only
     /// wait on each other. A repo read alone is still left to gix.
-    #[default]
     Single,
     /// gix's default: as many as it likes, every core for a big repo. With
     /// repos read side by side, that's for each of them: threads times
@@ -419,7 +418,9 @@ pub enum RepoThreads {
     /// By size: the biggest repos read first, each with threads in
     /// proportion to its share of all the repos' files (its index's), up
     /// to `disk`; most get one. For a batch whose slowest repo is big, so
-    /// it isn't left last on one thread with the rest done.
+    /// it isn't left last on one thread with the rest done. A repo read
+    /// alone is still left to gix. The default.
+    #[default]
     Adaptive,
 }
 
@@ -1224,10 +1225,10 @@ mod tests {
     }
 
     #[test]
-    fn threading_per_repo_are_single_unless_set_to_gixs_default() {
+    fn threading_per_repo_is_adaptive_unless_set() {
         assert_eq!(
             Config::default().concurrency.threading_per_repo,
-            RepoThreads::Single
+            RepoThreads::Adaptive
         );
         let c = Config::parse("[concurrency]\nthreading_per_repo = 'default'").unwrap();
         assert_eq!(c.concurrency.threading_per_repo, RepoThreads::Default);
@@ -1447,7 +1448,7 @@ mod tests {
             Concurrency {
                 disk: 2,
                 network: 5,
-                threading_per_repo: RepoThreads::Single,
+                threading_per_repo: RepoThreads::Adaptive,
             }
         );
         let c = Config::parse(
