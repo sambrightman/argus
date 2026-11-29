@@ -11,6 +11,7 @@ Releasing).
 
 ### New
 
+- In the TUI's messages (`v m`), `S` goes through the views the other way from `s`.
 - In the TUI's messages (`v m`), `s` first sorts the tree: each level slowest first (`o` by own time), what took no time after it; then every step slowest first and time by kind, as before. What's folded stays folded.
 - Another view of the messages (`s`, `o`) or another search keeps the cursor on its line where it's shown, else puts it on the slowest (or, as they happened, the newest); it used to go to the bottom every time. By kind, the line it was on before is kept for after, so a whole round of `s` comes back to it.
 - In the messages sorted by own time, each step's own time leads its line, the figure it's sorted by (its total in the parentheses); and how a step's time divides reads `(own 3ms, sub-steps 27ms overlapping, 45ms summed)`, by kind under `summed`, rather than `… from 45ms total`, which said total for two different things.
@@ -23,8 +24,9 @@ Releasing).
 
 ### Fixed
 
+- A repo that couldn't be read says why: its row (and `-v`) gave only an error's first line, as `does not appear to be a git repository`, leaving out its cause (`Missing HEAD at ".git/HEAD"`, or a file that couldn't be opened).
 - In the TUI, a repo needing attention only for an older branch's unpushed commits no longer leaves the list and comes back at each refresh: a refresh left that branch to be checked again after the rows show, and until then counted it for nothing. It now keeps what its last check said until checked again, as the rest of the repo's status stays until its refresh is in.
-- In the TUI, a repo being refreshed shows the spinner on its row until its status and its branches' check are both in, as a repo with a job running does; a branch not yet checked shows just its name, rather than "checking…".
+- In the TUI, a repo being refreshed shows the spinner on its row until its status and its branches' check are both in, as a repo with a job running does, and the header says how many are (`· refreshing 12 repos ⠋`); a branch not yet checked shows just its name, rather than "checking…".
 - A status no longer compares HEAD with the index when the index's tree cache says they're the same (as git takes it): nothing is staged, and HEAD's trees aren't read. Quicker for every repo, most for big ones; with `-v` the `files` step says so.
 - Statuses read side by side (a scan, a refresh of many repos) no longer each take every core for a big repo, as gix would: with hundreds of repos at once, they mostly waited on each other. Most check their files on one thread, the biggest on their share (see `threading_per_repo`). A repo's status read alone still takes them all.
 - Statuses read their remote branches' and tags' commits from `packed-refs` where it says them (as git writes it, `fully-peeled`), rather than reading each commit: repos with many remote branches are quicker, cold most of all (2,000 remote branches: 4ms to under 1ms with the files cached).

@@ -93,17 +93,16 @@ impl BranchInfo {
         !self.unchecked || self.carried
     }
 
-    /// Unchecked, the answers of `before` (the same branch's, from the
-    /// status before) if they were answers, its own name, tip and whether
+    /// Unchecked, the answers of `before` (the same-named branch's, from
+    /// the status before) if they were answers, its own tip and whether
     /// it's HEAD's kept: still due its own check. Moved since or not, they
     /// stand until that check says otherwise, as the whole repo's status
-    /// does until its refresh is in.
+    /// does until its refresh is in. Checked, it keeps its own.
     pub fn carry_from(&mut self, before: &BranchInfo) {
         if !self.unchecked || !before.answered() {
             return;
         }
         *self = BranchInfo {
-            name: std::mem::take(&mut self.name),
             tip: std::mem::take(&mut self.tip),
             is_head: self.is_head,
             unchecked: true,
@@ -440,8 +439,25 @@ impl RepoStatus {
 #[error("{0}")]
 pub struct StatusError(pub String);
 
-fn err(e: impl std::fmt::Display) -> StatusError {
-    StatusError(e.to_string())
+fn err(e: impl std::error::Error) -> StatusError {
+    StatusError(with_causes(&e))
+}
+
+/// `e`'s message, and each cause's after it (`…: …`): gix's message alone
+/// can be the least of it ("does not appear to be a git repository",
+/// caused by a `HEAD` missing, or no file it could open).
+fn with_causes(e: &dyn std::error::Error) -> String {
+    let mut said = e.to_string();
+    let mut cause = e.source();
+    while let Some(c) = cause {
+        let c_said = c.to_string();
+        // (a cause some errors repeat in their own message: once)
+        if !said.contains(&c_said) {
+            said = format!("{said}: {c_said}");
+        }
+        cause = c.source();
+    }
+    said
 }
 
 /// Options influencing how much work status does.
@@ -1438,7 +1454,7 @@ fn branches(
                         },
                         || crate::reach::exclusive(repo, tip, &likely, &remote_tips, remembered),
                     )
-                    .map_err(err)?;
+                    .map_err(StatusError)?;
                     Some(counted.n)
                 };
                 // absorbed into a remote's default branch: nothing of it is unpushed
@@ -2360,7 +2376,8 @@ fn detached_orphans(
     }
     // HEAD is likeliest to have been left on a branch's history
     let branches: Vec<gix::ObjectId> = refs.heads().filter_map(|i| refs.peel_at(i)).collect();
-    let counted = crate::reach::exclusive(repo, head, &branches, &tips, remembered).map_err(err)?;
+    let counted =
+        crate::reach::exclusive(repo, head, &branches, &tips, remembered).map_err(StatusError)?;
     Ok(counted.n)
 }
 
@@ -3002,6 +3019,49 @@ two
         let unsaid = packed.replacen(" fully-peeled", "", 1);
         std::fs::write(r.join(".git/packed-refs"), unsaid).unwrap();
         assert_eq!(peeled(&names[..1]), [None]);
+    }
+
+    /// A branch due a check takes what the same branch's last check said,
+    /// with its own tip and HEAD's or not; not one checked (its own
+    /// answers stand), nor from one never answered.
+    #[test]
+    fn a_branch_due_a_check_carries_the_last_answers_only() {
+        let info = |tip: &str, unpushed, unchecked| BranchInfo {
+            name: "b".into(),
+            upstream: None,
+            is_head: false,
+            tip: tip.into(),
+            merged: false,
+            absorbed: false,
+            unpushed,
+            own: None,
+            unchecked,
+            carried: false,
+        };
+        let answered = info("old", Some(2), false);
+        let mut due = BranchInfo {
+            is_head: true,
+            ..info("new", None, true)
+        };
+        due.carry_from(&answered);
+        assert_eq!(
+            (
+                due.tip.as_str(),
+                due.is_head,
+                due.unpushed,
+                due.unchecked,
+                due.carried
+            ),
+            ("new", true, Some(2), true, true)
+        );
+        assert!(due.is_unpushed() && due.answered());
+        let mut checked = info("new", Some(0), false);
+        checked.carry_from(&answered);
+        assert_eq!((checked.unpushed, checked.carried), (Some(0), false));
+        let mut due = info("new", None, true);
+        due.carry_from(&info("old", Some(2), true));
+        assert_eq!((due.unpushed, due.carried), (None, false));
+        assert!(!due.is_unpushed() && !due.answered());
     }
 
     /// Each ref packed is matched to what `packed-refs` says of it, as

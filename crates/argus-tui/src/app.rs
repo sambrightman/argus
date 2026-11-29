@@ -5728,6 +5728,11 @@ impl App {
         !self.refreshing.is_empty()
     }
 
+    /// How many repos have a status or branch check awaited.
+    pub fn refreshing_count(&self) -> usize {
+        self.refreshing.len()
+    }
+
     /// One awaited for each of `paths` is in.
     fn arrived<'a>(&mut self, paths: impl IntoIterator<Item = &'a PathBuf>) {
         for p in paths {

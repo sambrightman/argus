@@ -880,6 +880,18 @@ fn message_lines_line_up() {
     let screen = render(&mut app, 120, 30);
     assert_eq!(column(&screen, "status    "), 2, "{screen}");
     assert_eq!(column(&screen, "kind    "), 2, "{screen}");
+    // `S` the other way: every step slowest first, the sorted tree, the
+    // tree as it happened, then round to time by kind
+    for title in [
+        "messages, slowest first (",
+        "messages, each level slowest first (",
+        "messages (Tab folds; s each level slowest first",
+        "messages, time by kind (",
+    ] {
+        app.on_key(key('S'));
+        let screen = render(&mut app, 120, 30);
+        assert!(screen.contains(title), "{title}: {screen}");
+    }
 }
 
 /// `s` first sorts the tree: each level slowest first, what took no time
@@ -12597,8 +12609,8 @@ fn branches_left_unchecked_are_shown_as_refreshing_until_checked() {
     assert!(!app.is_refreshing(&c));
 }
 
-/// Two refreshes of a repo asked for at once: it shows as refreshing
-/// until both are in, not just the first.
+/// Two refreshes of a repo asked for at once: it shows as refreshing,
+/// the spinner on its row, until both are in, not just the first.
 #[test]
 fn a_repo_refreshed_twice_is_refreshing_until_both_are_in() {
     let (_sb, mut app) = setup_with("", |_| {});
@@ -12611,13 +12623,60 @@ fn a_repo_refreshed_twice_is_refreshing_until_both_are_in() {
         .path
         .clone();
     let reader = app.ws.status_reader();
+    // its row's first column: the spinner while refreshing
+    let lead = |app: &mut App| {
+        let screen = render(app, 100, 20);
+        let line = screen
+            .lines()
+            .find(|l| l.contains("clean"))
+            .unwrap()
+            .to_string();
+        line.chars().next().unwrap()
+    };
+    assert_ne!(lead(&mut app), '⠋');
     let refresh = Effect::Refresh(vec![c.clone()]);
     app.awaiting(&refresh);
     app.awaiting(&refresh);
+    assert!(app.any_refreshing());
+    assert_eq!(lead(&mut app), '⠋');
+    let header = render(&mut app, 100, 20)
+        .lines()
+        .next()
+        .unwrap()
+        .to_string();
+    assert!(header.ends_with(" · refreshing 1 repo ⠋"), "{header}");
     on_statuses(&mut app, vec![(c.clone(), reader.read(&c))]);
     assert!(app.is_refreshing(&c), "one still to come");
     on_statuses(&mut app, vec![(c.clone(), reader.read(&c))]);
     assert!(!app.is_refreshing(&c) && !app.any_refreshing());
+    assert_ne!(lead(&mut app), '⠋');
+    let header = render(&mut app, 100, 20)
+        .lines()
+        .next()
+        .unwrap()
+        .to_string();
+    assert!(!header.contains("refreshing"), "{header}");
+    // two repos at once: counted as two
+    let d = app
+        .ws
+        .entries
+        .iter()
+        .find(|e| e.path.ends_with("dirty"))
+        .unwrap()
+        .path
+        .clone();
+    app.awaiting(&Effect::Refresh(vec![c.clone(), d.clone()]));
+    let header = render(&mut app, 100, 20)
+        .lines()
+        .next()
+        .unwrap()
+        .to_string();
+    assert!(header.ends_with(" · refreshing 2 repos ⠋"), "{header}");
+    on_statuses(
+        &mut app,
+        vec![(c.clone(), reader.read(&c)), (d.clone(), reader.read(&d))],
+    );
+    assert!(!app.any_refreshing());
 }
 
 /// A status that finds files stale has its repo's index refreshed, and

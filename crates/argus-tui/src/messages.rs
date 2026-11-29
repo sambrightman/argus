@@ -36,6 +36,16 @@ impl By {
             By::Kinds => By::Tree,
         }
     }
+
+    /// The one before (`S`, `s` the other way).
+    fn previous(self) -> Self {
+        match self {
+            By::Tree => By::Kinds,
+            By::Sorted => By::Tree,
+            By::Slowest => By::Sorted,
+            By::Kinds => By::Slowest,
+        }
+    }
 }
 
 /// The window's state: how it's shown, sorted by own time rather than all
@@ -424,9 +434,12 @@ pub fn key(history: &[Event], m: &mut Messages, k: KeyEvent, page: usize) -> Key
             }
             None => {}
         },
-        KeyCode::Char('s') => {
+        KeyCode::Char(c @ ('s' | 'S')) => {
             let (was, from) = (on(history, m), m.by);
-            m.by = m.by.next();
+            m.by = match c {
+                's' => m.by.next(),
+                _ => m.by.previous(),
+            };
             m.top = 0;
             place(history, m, was, from);
         }

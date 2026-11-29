@@ -228,6 +228,14 @@ fn draw_list(f: &mut Frame, app: &mut App, v: &View, area: Rect) -> Vec<LinkAt> 
         }
         if app.scanning {
             s.push_str(&format!(" · scanning {}", v.icons.spin(v.tick)));
+        } else if app.any_refreshing() {
+            // (statuses or branch checks awaited, each repo's row spinning)
+            let n = app.refreshing_count();
+            s.push_str(&format!(
+                " · refreshing {n} {} {}",
+                plural(n, "repo", "repos"),
+                v.icons.spin(v.tick)
+            ));
         }
         s
     };

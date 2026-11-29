@@ -235,6 +235,8 @@ fn errors_are_entries_not_failures() {
     let e = b.error().unwrap();
     assert!(!e.contains(&*broken.to_string_lossy()), "{e}");
     assert!(e.contains("does not appear to be a git repository"), "{e}");
+    // and why: gix's cause, not left out
+    assert!(e.contains("Missing HEAD"), "{e}");
     assert!(!e.starts_with([' ', '"', ':']), "{e:?}");
 }
 
