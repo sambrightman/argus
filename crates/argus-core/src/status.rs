@@ -443,9 +443,10 @@ fn err(e: impl std::error::Error) -> StatusError {
     StatusError(with_causes(&e))
 }
 
-/// `e`'s message, and each cause's after it (`…: …`): gix's message alone
-/// can be the least of it ("does not appear to be a git repository",
-/// caused by a `HEAD` missing, or no file it could open).
+/// `e`'s message, and each cause's on a line of its own after it: gix's
+/// message alone can be the least of it ("does not appear to be a git
+/// repository", caused by a `HEAD` missing, or no file it could open).
+/// The first line is the error in short (a row says it; its details all).
 fn with_causes(e: &dyn std::error::Error) -> String {
     let mut said = e.to_string();
     let mut cause = e.source();
@@ -453,7 +454,7 @@ fn with_causes(e: &dyn std::error::Error) -> String {
         let c_said = c.to_string();
         // (a cause some errors repeat in their own message: once)
         if !said.contains(&c_said) {
-            said = format!("{said}: {c_said}");
+            said = format!("{said}\n{c_said}");
         }
         cause = c.source();
     }
@@ -515,8 +516,10 @@ fn traced(
     let what = || format!("status {}", crate::paths::contract_tilde(path));
     crate::trace::step("status", what, || {
         let r = read();
-        if r.is_err() {
-            crate::trace::amend(|| format!("{}, failed", what()));
+        if let Err(e) = &r {
+            // (the error in short: its first line)
+            let short = e.0.lines().next().unwrap_or_default();
+            crate::trace::amend(|| format!("{}, failed: {short}", what()));
         }
         r
     })

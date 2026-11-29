@@ -1279,6 +1279,22 @@ mod tests {
         }
     }
 
+    /// Each order is spelt in the config as `as_str` says, and `next`
+    /// goes through them all in turn, back to the first.
+    #[test]
+    fn repo_orders_spell_as_parsed_and_cycle() {
+        for o in RepoOrder::ALL {
+            let c = Config::parse(&format!("[ui]\nsort = '{}'", o.as_str())).unwrap();
+            assert_eq!(c.ui.sort, o, "{}", o.as_str());
+        }
+        let mut seen = vec![RepoOrder::default()];
+        for _ in 1..RepoOrder::ALL.len() {
+            seen.push(seen.last().unwrap().next());
+        }
+        assert_eq!(seen, RepoOrder::ALL);
+        assert_eq!(RepoOrder::ALL[4].next(), RepoOrder::ALL[0]);
+    }
+
     #[test]
     fn threading_per_repo_is_adaptive_unless_set() {
         assert_eq!(

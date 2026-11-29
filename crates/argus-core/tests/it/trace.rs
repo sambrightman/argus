@@ -129,7 +129,18 @@ fn a_failed_status_says_so() {
     let [status] = &got[..] else {
         panic!("one status in {got:?}");
     };
-    assert!(status.what.ends_with("not-a-repo, failed"), "{status:?}");
+    // failed, and why in short: the error's first line, not its causes
+    assert!(status.what.contains("not-a-repo, failed: "), "{status:?}");
+    assert!(!status.what.contains('\n'), "{status:?}");
+    let err = status_err(&not_a_repo);
+    let short = err.lines().next().unwrap();
+    assert!(status.what.ends_with(short), "{status:?} for {err}");
+}
+
+fn status_err(p: &std::path::Path) -> String {
+    argus_core::status::status(p, Default::default())
+        .unwrap_err()
+        .0
 }
 
 /// Each job run is a step, said by its label, holding its git commands;

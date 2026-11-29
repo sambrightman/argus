@@ -25,7 +25,7 @@ Releasing).
 
 ### Fixed
 
-- A repo that couldn't be read says why: its row (and `-v`) gave only an error's first line, as `does not appear to be a git repository`, leaving out its cause (`Missing HEAD at ".git/HEAD"`, or a file that couldn't be opened).
+- A repo that couldn't be read says why: an error kept only its first line, as `does not appear to be a git repository`, leaving out its cause (`Missing HEAD at ".git/HEAD"`, or a file that couldn't be opened). Its row still says the error in short; its details say each cause under it, indented; with `-v`, its status says `failed:` and the error in short.
 - In the TUI, a repo needing attention only for an older branch's unpushed commits no longer leaves the list and comes back at each refresh: a refresh left that branch to be checked again after the rows show, and until then counted it for nothing. It now keeps what its last check said until checked again, as the rest of the repo's status stays until its refresh is in.
 - In the TUI, a repo being refreshed shows the spinner on its row until its status and its branches' check are both in, as a repo with a job running does, and the header says how many are (`· refreshing 12 repos ⠋`); a branch not yet checked shows just its name, rather than "checking…".
 - A status no longer compares HEAD with the index when the index's tree cache says they're the same (as git takes it): nothing is staged, and HEAD's trees aren't read. Quicker for every repo, most for big ones; with `-v` the `files` step says so.

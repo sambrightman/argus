@@ -460,8 +460,13 @@ pub fn details(
     };
     let mut v = vec![info("path", vec![plain(contract_tilde(&e.path))])];
     if let Some(err) = e.error() {
+        // the error, then each cause under it, indented
         for (n, l) in err.lines().take(6).enumerate() {
-            v.push(line(vec![styled(Role::Error, l.to_string())]).at(Seg::Text(n)));
+            let l = match n {
+                0 => l.to_string(),
+                _ => format!("  {l}"),
+            };
+            v.push(line(vec![styled(Role::Error, l)]).at(Seg::Text(n)));
         }
         return v;
     }

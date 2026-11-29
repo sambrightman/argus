@@ -12726,6 +12726,87 @@ fn a_repo_refreshed_twice_is_refreshing_until_both_are_in() {
     assert!(!app.any_refreshing());
 }
 
+/// A repo whose status comes back an error (its `.git` gone) while the
+/// cursor is in its unfolded details, or on its row, doesn't crash the
+/// rebuild; nor does it again, nor once its folder is gone too (dropped).
+#[test]
+fn a_repo_turning_to_an_error_under_the_cursor_is_rebuilt_safely() {
+    let (sb, mut app) = setup_with("", |_| {});
+    let d = sb.path("dev/dirty").canonicalize().unwrap();
+    let reader = app.ws.status_reader();
+    cursor_on_detail(&mut app, "dirty", "    M README");
+    std::fs::rename(d.join(".git"), sb.path("dirty.git")).unwrap();
+    on_statuses(&mut app, vec![(d.clone(), reader.read(&d))]);
+    render(&mut app, 100, 30);
+    // again, the cursor on its row
+    app.cursor = app
+        .rows
+        .iter()
+        .position(|r| matches!(r, Row::Repo(i) if app.ws.entries[*i].path == d))
+        .unwrap();
+    app.on_key(code(KeyCode::Tab));
+    on_statuses(&mut app, vec![(d.clone(), reader.read(&d))]);
+    render(&mut app, 100, 30);
+    // its folder gone too: dropped from the list, the cursor still in it
+    std::fs::rename(&d, sb.path("dirty-moved")).unwrap();
+    on_statuses(&mut app, vec![(d.clone(), reader.read(&d))]);
+    on_statuses(&mut app, vec![(d.clone(), reader.read(&d))]);
+    render(&mut app, 100, 30);
+    assert!(app.cursor < app.rows.len().max(1));
+}
+
+/// An error row says the error in short; unfolded, its details say each
+/// cause under it, indented. Refreshing everything with the cursor in
+/// them doesn't crash the rebuild.
+#[test]
+fn refreshing_with_the_cursor_in_an_error_rows_details() {
+    let (sb, mut app) = setup_with("", |sb| {
+        std::fs::create_dir_all(sb.path("dev/broken/.git")).unwrap();
+    });
+    let b = sb.path("dev/broken").canonicalize().unwrap();
+    let at = app
+        .rows
+        .iter()
+        .position(|r| matches!(r, Row::Repo(i) if app.ws.entries[*i].path == b))
+        .unwrap();
+    app.cursor = at;
+    app.on_key(code(KeyCode::Tab));
+    let shown = render(&mut app, 120, 40);
+    // its row says the error in short; its details, why, under it
+    let row = shown.lines().find(|l| l.contains("!! ")).unwrap();
+    assert!(
+        row.contains("does not appear to be a git repository"),
+        "{row}"
+    );
+    assert!(!row.contains("Missing HEAD"), "{row}");
+    let error_at = shown
+        .lines()
+        .position(|l| l.trim_start().starts_with("does not appear"))
+        .unwrap();
+    let cause = shown.lines().nth(error_at + 1).unwrap();
+    let indent = |l: &str| l.len() - l.trim_start().len();
+    assert!(cause.trim_start().starts_with("Missing HEAD"), "{shown}");
+    assert_eq!(
+        indent(cause),
+        indent(shown.lines().nth(error_at).unwrap()) + 2,
+        "{shown}"
+    );
+    // the last of its details
+    while matches!(app.rows.get(app.cursor + 1), Some(Row::Detail { .. })) {
+        app.cursor += 1;
+    }
+    let fx = app.act(Action::Refresh);
+    let Some(Effect::Refresh(paths)) = fx.first().cloned() else {
+        panic!("{fx:?}");
+    };
+    app.awaiting(&Effect::Refresh(paths.clone()));
+    let reader = app.ws.status_reader();
+    let batch: Vec<_> = paths.iter().map(|p| (p.clone(), reader.read(p))).collect();
+    on_statuses(&mut app, batch);
+    render(&mut app, 120, 40);
+    let _ = shown;
+}
+
 /// A status that finds files stale has its repo's index refreshed, and
 /// only its: another repo found stale before isn't refreshed again for
 /// it, and one found with none stale isn't refreshed at all.
