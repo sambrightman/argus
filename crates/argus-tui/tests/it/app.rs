@@ -12807,6 +12807,62 @@ fn refreshing_with_the_cursor_in_an_error_rows_details() {
     let _ = shown;
 }
 
+/// A repo dropped from the list (its status failed twice, its folder
+/// gone) while the cursor is on a repo listed after it: the cursor stays
+/// on that repo, no crash (the rows' indices were stale once the entry
+/// went).
+#[test]
+fn a_repo_dropped_before_the_cursor_keeps_the_cursor_on_its_repo() {
+    let (sb, mut app) = setup_with("", |_| {});
+    // by path: clean, dirty, feature; dirty goes, the cursor on feature
+    app.ws.config.ui.sort = argus_core::config::RepoOrder::Path;
+    app.rebuild();
+    let d = sb.path("dev/dirty").canonicalize().unwrap();
+    let f = sb.path("dev/feature").canonicalize().unwrap();
+    let row_of = |app: &App, p: &std::path::Path| {
+        app.rows
+            .iter()
+            .position(|r| matches!(r, Row::Repo(i) if app.ws.entries[*i].path == p))
+    };
+    app.cursor = row_of(&app, &f).unwrap();
+    let reader = app.ws.status_reader();
+    std::fs::rename(&d, sb.path("dirty-moved")).unwrap();
+    on_statuses(&mut app, vec![(d.clone(), reader.read(&d))]);
+    assert!(row_of(&app, &d).is_some(), "an error, shown once");
+    on_statuses(&mut app, vec![(d.clone(), reader.read(&d))]);
+    assert_eq!(row_of(&app, &d), None, "gone twice: dropped");
+    let Row::Repo(i) = app.rows[app.cursor] else {
+        panic!("not on a repo")
+    };
+    assert_eq!(app.ws.entries[i].path, f);
+}
+
+/// A scan coming back with fewer repos (one before the cursor's gone)
+/// keeps the cursor on its repo, no crash.
+#[test]
+fn a_scan_with_fewer_repos_keeps_the_cursor_on_its_repo() {
+    let (sb, mut app) = setup_with("", |_| {});
+    app.ws.config.ui.sort = argus_core::config::RepoOrder::Path;
+    app.rebuild();
+    let f = sb.path("dev/feature").canonicalize().unwrap();
+    app.cursor = app
+        .rows
+        .iter()
+        .position(|r| matches!(r, Row::Repo(i) if app.ws.entries[*i].path == f))
+        .unwrap();
+    let mut entries = app.ws.entries.clone();
+    entries.retain(|e| !e.path.ends_with("clean"));
+    app.on_msg(Msg::Scanned {
+        entries,
+        truncated: vec![],
+        barren: vec![],
+    });
+    let Row::Repo(i) = app.rows[app.cursor] else {
+        panic!("not on a repo")
+    };
+    assert_eq!(app.ws.entries[i].path, f);
+}
+
 /// A status that finds files stale has its repo's index refreshed, and
 /// only its: another repo found stale before isn't refreshed again for
 /// it, and one found with none stale isn't refreshed at all.

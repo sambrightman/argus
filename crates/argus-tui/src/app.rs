@@ -806,6 +806,10 @@ pub struct App {
     /// How many times the rows have been rebuilt (for tests of batching).
     #[doc(hidden)]
     pub rebuilds: usize,
+    /// Each entry's path as it was when the rows were built: a row's repo
+    /// index means that one, though entries may have been dropped, added
+    /// or replaced since (a status's, a scan's), until the next build.
+    built_for: Vec<PathBuf>,
     /// Questions from the background, waiting until nothing else is being
     /// asked ([`Self::ask_when_free`]).
     waiting: std::collections::VecDeque<(String, Confirmed)>,
@@ -875,6 +879,7 @@ impl App {
             chains: HashMap::new(),
             forge: HashMap::new(),
             rebuilds: 0,
+            built_for: vec![],
             waiting: Default::default(),
             queued: vec![],
             ignore_menu: None,
@@ -977,7 +982,9 @@ impl App {
             })
             .collect();
         Some(Place {
-            root: self.ws.entries[i].path.clone(),
+            // (the repo the row was built for: entries may have changed
+            // under it since, the rows not yet)
+            root: self.built_for.get(i)?.clone(),
             id,
             beside,
         })
@@ -1030,6 +1037,7 @@ impl App {
 
     fn build_rows(&mut self) {
         self.rebuilds += 1;
+        self.built_for = self.ws.entries.iter().map(|e| e.path.clone()).collect();
         // nested repos unfolded: entries of their own (again, after a scan),
         // each inside the one before
         let nested: Vec<(PathBuf, Vec<String>)> = self

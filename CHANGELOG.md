@@ -25,6 +25,7 @@ Releasing).
 
 ### Fixed
 
+- The TUI no longer crashes (`index out of bounds` in `app.rs`) when a repo listed before the cursor's leaves the list: dropped after its folder went (its status failing twice), dropped with `D`, or missing from a rescan. Where the cursor was was worked out from the rows as they were, against the repos as they are.
 - A repo that couldn't be read says why: an error kept only its first line, as `does not appear to be a git repository`, leaving out its cause (`Missing HEAD at ".git/HEAD"`, or a file that couldn't be opened). Its row still says the error in short; its details say each cause under it, indented; with `-v`, its status says `failed:` and the error in short.
 - In the TUI, a repo needing attention only for an older branch's unpushed commits no longer leaves the list and comes back at each refresh: a refresh left that branch to be checked again after the rows show, and until then counted it for nothing. It now keeps what its last check said until checked again, as the rest of the repo's status stays until its refresh is in.
 - In the TUI, a repo being refreshed shows the spinner on its row until its status and its branches' check are both in, as a repo with a job running does, and the header says how many are (`· refreshing 12 repos ⠋`); a branch not yet checked shows just its name, rather than "checking…".
