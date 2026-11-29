@@ -2482,11 +2482,13 @@ impl Listed {
 /// (not a symbolic link), else the index's, else HEAD's.
 fn modules_bytes(repo: &gix::Repository) -> Option<Vec<u8>> {
     let path = repo.modules_path()?;
-    match path.symlink_metadata() {
-        Ok(m) if m.file_type().is_symlink() => {}
-        Ok(_) => return std::fs::read(&path).ok(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => return None,
+    // (as git: anything but a file there that can be looked at, the
+    // index's; gix gives up on an error other than none being there)
+    if path
+        .symlink_metadata()
+        .is_ok_and(|m| !m.file_type().is_symlink())
+    {
+        return std::fs::read(&path).ok();
     }
     let name = ".gitmodules";
     let staged = repo
@@ -2682,11 +2684,14 @@ mod tests {
 	url = ../a
 [core]
 	path = not-a-submodule
+[remote "origin"]
+	path = not-a-submodule-either
 [submodule]
 	path = nameless
 [Submodule "b c"]
 	PATH = "dir/b c" ; said
 	Ignore = dirty
+	branch = after-ignore
 [submodule "a"]
 	path = again/a
 	ignore = all
