@@ -130,6 +130,27 @@ pub fn commit(dir: &Path, msg: &str) {
     git(dir, &["commit", "-q", "--allow-empty", "-m", msg]);
 }
 
+/// [`commit`], authored and committed at `date` (as git takes it, e.g.
+/// `2020-01-02T12:00:00`): for an order by time that ties can't decide.
+pub fn commit_at(dir: &Path, msg: &str, date: &str) {
+    git(dir, &["add", "-A"]);
+    let out = Command::new("git")
+        .current_dir(dir)
+        .args(["commit", "-q", "--allow-empty", "-m", msg])
+        .env("GIT_CONFIG_GLOBAL", global_config())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_DATE", date)
+        .env("GIT_COMMITTER_DATE", date)
+        .output()
+        .expect("spawn git");
+    assert!(
+        out.status.success(),
+        "git commit in {} failed:\n{}",
+        dir.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 pub struct Sandbox {
     pub dir: TempDir,
 }

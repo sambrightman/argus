@@ -15,7 +15,7 @@ use argus_core::paths::contract_tilde;
 use argus_core::pull::{plan_tracks, plan_updates};
 use argus_core::runner::{Event, run_jobs};
 use argus_core::state::State;
-use argus_core::testkit::{Sandbox, commit, git, touch_back, write};
+use argus_core::testkit::{Sandbox, commit, commit_at, git, touch_back, write};
 use argus_core::{ViewFilter, Workspace};
 
 fn ws(sb: &Sandbox, extra: &str) -> Workspace {
@@ -2500,23 +2500,14 @@ fn a_refresh_keeps_an_unmoved_branchs_last_check_until_the_next() {
     let r = sb.clone_as_github("acme", "w", "dev/w");
     let r = r.canonicalize().unwrap();
     // a day apart, b00 the oldest: the two oldest left unchecked
-    let dated = |n: u32| {
-        let date = format!("2020-01-{:02}T12:00:00", n + 1);
-        let ok = std::process::Command::new("git")
-            .args(["commit", "-q", "-am", &format!("b{n}")])
-            .env("GIT_AUTHOR_DATE", &date)
-            .env("GIT_COMMITTER_DATE", &date)
-            .current_dir(&r)
-            .status()
-            .unwrap()
-            .success();
-        assert!(ok);
-    };
     for n in 0..12 {
         git(&r, &["switch", "-q", "-c", &format!("b{n:02}"), "main"]);
         write(&r, "f", &format!("{n}\n"));
-        git(&r, &["add", "f"]);
-        dated(n);
+        commit_at(
+            &r,
+            &format!("b{n}"),
+            &format!("2020-01-{:02}T12:00:00", n + 1),
+        );
     }
     git(&r, &["switch", "-q", "main"]);
     let cfg = format!("roots = ['{}']", sb.path("dev").display());
