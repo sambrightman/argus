@@ -723,11 +723,13 @@ fn other_remotes(repo: &gix::Repository, remote: Option<&str>) -> Vec<String> {
 /// packed-refs check each, and `open` dominated status's time.
 struct Refs<'r> {
     refs: Vec<gix::Reference<'r>>,
-    by_name: HashMap<String, usize>,
+    /// `refs`' positions in name order, for lookups by name (a binary
+    /// search: no key copied for each of thousands of refs).
+    order: Vec<usize>,
     peeled: RefCell<HashMap<usize, Option<gix::ObjectId>>>,
-    /// What `packed-refs` holds, by name: each ref's target and what it
-    /// peels to, where the file says it's fully peeled (else empty).
-    packed: HashMap<String, (gix::ObjectId, gix::ObjectId)>,
+    /// What `packed-refs` says of each ref, by position, where the file
+    /// says it's fully peeled: its target and what that peels to.
+    packed: Vec<Option<(gix::ObjectId, gix::ObjectId)>>,
 }
 
 impl<'r> Refs<'r> {
@@ -750,25 +752,39 @@ impl<'r> Refs<'r> {
                 }
             }
         }
-        let by_name = refs
-            .iter()
-            .enumerate()
-            .map(|(i, r)| (r.name().as_bstr().to_str_lossy().into_owned(), i))
-            .collect();
+        // (in name order already, as gix gives them: sorted again only to
+        // be sure, which for sorted input is one pass)
+        let mut order: Vec<usize> = (0..refs.len()).collect();
+        order.sort_by(|&a, &b| refs[a].name().as_bstr().cmp(refs[b].name().as_bstr()));
+        let packed = fully_peeled(repo, &refs, &order);
         Ok(Refs {
             refs,
-            by_name,
+            order,
             peeled: RefCell::default(),
-            packed: fully_peeled(repo),
+            packed,
         })
     }
 
+    /// The position of the ref named `name`.
+    fn position(&self, name: &str) -> Option<usize> {
+        self.order
+            .binary_search_by(|&i| {
+                self.refs[i]
+                    .name()
+                    .as_bstr()
+                    .as_bytes()
+                    .cmp(name.as_bytes())
+            })
+            .ok()
+            .map(|at| self.order[at])
+    }
+
     fn get(&self, name: &str) -> Option<&gix::Reference<'r>> {
-        self.by_name.get(name).map(|&i| &self.refs[i])
+        self.position(name).map(|i| &self.refs[i])
     }
 
     fn exists(&self, name: &str) -> bool {
-        self.by_name.contains_key(name)
+        self.position(name).is_some()
     }
 
     /// Indices of the refs under `prefix` (e.g. `refs/heads/`).
@@ -787,10 +803,8 @@ impl<'r> Refs<'r> {
         }
         // where it's where packed-refs has it, peeled as that says: no
         // object read (gix reads it, though the file says: TODO.md)
-        let r = &self.refs[i];
-        if let gix::refs::TargetRef::Object(target) = r.target()
-            && let Some(&(packed, peeled)) =
-                self.packed.get(r.name().as_bstr().to_str_lossy().as_ref())
+        if let gix::refs::TargetRef::Object(target) = self.refs[i].target()
+            && let Some((packed, peeled)) = self.packed[i]
             && packed == target
         {
             return Some(peeled);
@@ -801,41 +815,60 @@ impl<'r> Refs<'r> {
     }
 
     fn peel(&self, name: &str) -> Option<gix::ObjectId> {
-        self.by_name.get(name).and_then(|&i| self.peel_at(i))
+        self.position(name).and_then(|i| self.peel_at(i))
     }
 }
 
-/// What `repo`'s `packed-refs` holds, by name: each ref's target and what
-/// it peels to, if the file says it's fully peeled (`# pack-refs with:
-/// … fully-peeled`, as git writes it: a ref to a tag has its peeled line,
-/// so one without points at no tag). Else, or unreadable, nothing.
-fn fully_peeled(repo: &gix::Repository) -> HashMap<String, (gix::ObjectId, gix::ObjectId)> {
-    use gix::bstr::ByteSlice;
-    let Ok(bytes) = std::fs::read(repo.common_dir().join("packed-refs")) else {
-        return HashMap::new();
-    };
-    let header = bytes.lines().next().unwrap_or_default();
-    let fully = header
-        .strip_prefix(b"# pack-refs with: ")
-        .is_some_and(|traits| traits.split_str(" ").any(|t| t.trim() == b"fully-peeled"));
-    if !fully {
-        return HashMap::new();
+/// What `repo`'s `packed-refs` says of each of `refs` (by position;
+/// `order`, their positions in name order), if the file says it's fully
+/// peeled (`# pack-refs with: … fully-peeled`, as git writes it: a ref
+/// to a tag has its peeled line, so one without points at no tag): its
+/// target and what that peels to. Else, or unreadable, nothing. The file
+/// as gix holds it (read once, mapped if big), its entries matched to
+/// the refs in one pass, both in name order; gix keeps the header to
+/// itself, so its first line is read here, a few bytes.
+fn fully_peeled(
+    repo: &gix::Repository,
+    refs: &[gix::Reference<'_>],
+    order: &[usize],
+) -> Vec<Option<(gix::ObjectId, gix::ObjectId)>> {
+    use std::io::Read;
+    let mut said = vec![None; refs.len()];
+    let fully = (|| {
+        let mut head = [0u8; 256];
+        let mut file = std::fs::File::open(repo.common_dir().join("packed-refs")).ok()?;
+        let n = file.read(&mut head).ok()?;
+        let line = head[..n].split(|&b| b == b'\n').next()?;
+        let traits = line.strip_prefix(b"# pack-refs with: ")?;
+        Some(
+            traits
+                .split(|&b| b == b' ')
+                .any(|t| t.trim_ascii() == b"fully-peeled"),
+        )
+    })();
+    if fully != Some(true) {
+        return said;
     }
-    let Ok(buffer) = gix::refs::packed::Buffer::from_bytes(&bytes, repo.object_hash()) else {
-        return HashMap::new();
+    let Ok(Some(buffer)) = repo.refs.cached_packed_buffer() else {
+        return said;
     };
     let Ok(entries) = buffer.iter() else {
-        return HashMap::new();
+        return said;
     };
-    entries
-        .filter_map(Result::ok)
-        .map(|r| {
-            (
-                r.name.as_bstr().to_str_lossy().into_owned(),
-                (r.target(), r.object()),
-            )
-        })
-        .collect()
+    let mut next = order.iter().peekable();
+    for p in entries.filter_map(Result::ok) {
+        let name = p.name.as_bstr();
+        while next
+            .next_if(|&&i| refs[i].name().as_bstr() < name)
+            .is_some()
+        {}
+        if let Some(&&i) = next.peek()
+            && refs[i].name().as_bstr() == name
+        {
+            said[i] = Some((p.target(), p.object()));
+        }
+    }
+    said
 }
 
 /// A repo's status, each part of it a step.
@@ -2923,6 +2956,54 @@ two
         let unsaid = packed.replacen(" fully-peeled", "", 1);
         std::fs::write(r.join(".git/packed-refs"), unsaid).unwrap();
         assert_eq!(peeled(&names[..1]), [None]);
+    }
+
+    /// Each ref packed is matched to what `packed-refs` says of it, as
+    /// gix finds it there one by one, across branches, remote branches
+    /// and tags, with a loose one among them the file doesn't hold; and
+    /// each is found by its name.
+    #[test]
+    fn packed_refs_are_matched_to_the_refs_in_one_pass() {
+        use crate::testkit::{Sandbox, commit, git};
+        let sb = Sandbox::new();
+        let r = sb.init("r");
+        commit(&r, "one");
+        for b in ["a", "m/x", "z"] {
+            git(&r, &["branch", b]);
+            git(
+                &r,
+                &["update-ref", &format!("refs/remotes/origin/{b}"), "HEAD"],
+            );
+        }
+        git(&r, &["tag", "light"]);
+        git(&r, &["tag", "-a", "-m", "t", "heavy"]);
+        git(&r, &["pack-refs", "--all"]);
+        // loose only, between packed ones
+        git(&r, &["update-ref", "refs/remotes/origin/n", "HEAD"]);
+        let repo = gix::open(&r).unwrap();
+        let refs = Refs::read(&repo).unwrap();
+        let buffer = repo.refs.cached_packed_buffer().unwrap().unwrap();
+        let mut packed = 0;
+        for (i, rf) in refs.refs.iter().enumerate() {
+            let name = rf.name();
+            let want = buffer
+                .try_find(name.as_partial_name())
+                .unwrap()
+                .map(|p| (p.target(), p.object()));
+            assert_eq!(refs.packed[i], want, "{name:?}");
+            packed += want.is_some() as usize;
+            let name = name.as_bstr().to_str_lossy();
+            assert_eq!(refs.position(&name), Some(i), "{name}");
+        }
+        // main, a, m/x, z; three remote branches; two tags
+        assert_eq!((refs.refs.len(), packed), (10, 9));
+        let tagged = refs.position("refs/tags/heavy").unwrap();
+        assert_ne!(
+            refs.packed[tagged].map(|p| p.0),
+            refs.packed[tagged].map(|p| p.1)
+        );
+        assert_eq!(refs.position("refs/heads/m"), None);
+        assert!(!refs.exists("refs/heads/nope") && refs.exists("refs/heads/m/x"));
     }
 
     #[test]

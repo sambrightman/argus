@@ -34,16 +34,24 @@ deferred.
   does on threads of its own). Would need gix's threads attributed to
   the step that started them.
 
-- **The TUI's rows as their statuses arrive,** rather than all at once
-  when the scan is done (today the first rows wait for every status,
-  the slowest repo's included: `startup`). The statuses come in one by
-  one already (each repo's children right after it); the list would
-  be drawn from those in so far, at most once a frame, the rest
-  waiting. To weigh: rebuilding the rows that often (`cargo bench -p
-  argus-git-tui --bench tui -- "rebuild rows"`), rows moving as
-  attention sorts them (the cursor kept on its repo), what a repo with
-  no status yet shows, and the flags and parents worked out once all
-  are in. Perhaps optional, if it costs more than it looks worth.
+- **The startup scan's rows as their statuses arrive,** as a refresh
+  of all already has them: its statuses come to the UI thread one by
+  one, applied once a frame, whatever's in (`on_statuses`). The startup
+  scan instead runs `Workspace::scan` on a worker and sends the lot
+  when done, so the first rows wait for the slowest repo (`startup`).
+  It could send them as a refresh does, the discovery first. To weigh:
+  rebuilding the rows that often (`cargo bench -p argus-git-tui --bench
+  tui -- "rebuild rows"`), rows moving as attention sorts them (the
+  cursor kept on its repo), and the children, read with their parents
+  in a scan (`statuses_and_children`), which a refresh reads on the UI
+  thread (next).
+
+- **A refresh reads new children's statuses on the UI thread.** The
+  statuses come from a worker, but the submodules and worktrees they
+  name that aren't listed yet (a worktree added since the scan) are
+  read by `add_children`, from `update_statuses`, on the thread drawing
+  the screen. Rare and few, so not slow in practice; the worker could
+  read them with their parents, as a scan does, and send them along.
 
 - **Terminals drawing ambiguous-width symbols two cells wide** (CJK
   setting): detect it and swap those icons. Today `demo --glyphs` marks
@@ -89,7 +97,11 @@ deferred.
   which isn't free with the object cache on. Meanwhile argus peels from
   `packed-refs` itself (`fully_peeled` and `Refs::peel_at` in
   `status.rs`): a ref still where the file has it takes the file's
-  answer. Once #3254 is released, remove that and let gix peel.
+  answer, from gix's own copy of the file, its entries matched to the
+  refs in one pass, both in name order (gix's `try_find` for each was
+  3.5 times slower than the map it replaced), with only the header line
+  read again (gix doesn't say whether it's fully peeled: another thing
+  to ask). Once #3254 is released, remove that and let gix peel.
   - **Status with many submodules is quadratic.** For each submodule,
     `BuiltinSubmoduleStatus::status` (`gix/src/status/index_worktree.rs`)
     calls `repo.submodules()` and searches the whole list by path: a
