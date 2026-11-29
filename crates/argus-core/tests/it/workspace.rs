@@ -2488,6 +2488,81 @@ fn a_parents_submodule_lines_come_from_the_submodules_own_statuses() {
     assert_eq!(line(&shown(&w, &top), "mid"), None, "and gone again");
 }
 
+/// A refresh leaves the older branches unchecked again, but each keeps
+/// what its last check said while it's due its next, unless it moved:
+/// an issue it raised (unpushed, here) stays meanwhile, rather than going
+/// until the check comes back (and the repo's row with it, in the TUI's
+/// list of those needing attention).
+#[test]
+fn a_refresh_keeps_an_unmoved_branchs_last_check_until_the_next() {
+    let sb = Sandbox::new();
+    sb.remote("acme", "w");
+    let r = sb.clone_as_github("acme", "w", "dev/w");
+    let r = r.canonicalize().unwrap();
+    // a day apart, b00 the oldest: the two oldest left unchecked
+    let dated = |n: u32| {
+        let date = format!("2020-01-{:02}T12:00:00", n + 1);
+        let ok = std::process::Command::new("git")
+            .args(["commit", "-q", "-am", &format!("b{n}")])
+            .env("GIT_AUTHOR_DATE", &date)
+            .env("GIT_COMMITTER_DATE", &date)
+            .current_dir(&r)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+    };
+    for n in 0..12 {
+        git(&r, &["switch", "-q", "-c", &format!("b{n:02}"), "main"]);
+        write(&r, "f", &format!("{n}\n"));
+        git(&r, &["add", "f"]);
+        dated(n);
+    }
+    git(&r, &["switch", "-q", "main"]);
+    let cfg = format!("roots = ['{}']", sb.path("dev").display());
+    let mut w = Workspace::new(Config::parse(&cfg).unwrap(), State::default()).unwrap();
+    w.keep_repos_open();
+    w.check_branches_later();
+    w.scan();
+    let unpushed = |w: &Workspace| {
+        w.get(&r).unwrap().issues.iter().find_map(|i| match i {
+            Issue::UnpushedBranches(n) => Some(*n),
+            _ => None,
+        })
+    };
+    // (unchecked, and of those, carried)
+    let left = |w: &Workspace| {
+        let s = w.get(&r).unwrap().status().unwrap();
+        let due: Vec<_> = s.branches.iter().filter(|b| b.unchecked).collect();
+        (due.len(), due.iter().filter(|b| b.carried).count())
+    };
+    assert_eq!((left(&w), unpushed(&w)), ((2, 0), Some(10)));
+    let now = w.status_reader().branches(&r);
+    w.update_branches([(r.clone(), now)]);
+    assert_eq!((left(&w), unpushed(&w)), ((0, 0), Some(12)));
+    // refreshed: due again, their answers kept
+    w.refresh(&r);
+    assert_eq!((left(&w), unpushed(&w)), ((2, 2), Some(12)));
+    assert_eq!(w.unchecked(), std::slice::from_ref(&r), "still to check");
+    // one moved (to the other's commit, so still among the oldest), the
+    // repo refreshed: its answer is no longer its, the other's kept
+    git(&r, &["branch", "-f", "b00", "b01"]);
+    w.refresh(&r);
+    let carried = |w: &Workspace| -> Vec<(String, bool)> {
+        let s = w.get(&r).unwrap().status().unwrap();
+        let due = s.branches.iter().filter(|b| b.unchecked);
+        due.map(|b| (b.name.clone(), b.carried)).collect()
+    };
+    assert_eq!(
+        carried(&w),
+        [("b00".to_string(), false), ("b01".to_string(), true)]
+    );
+    assert_eq!(unpushed(&w), Some(11), "b00 not known, b01 as it was");
+    let now = w.status_reader().branches(&r);
+    w.update_branches([(r.clone(), now)]);
+    assert_eq!((left(&w), unpushed(&w)), ((0, 0), Some(12)));
+}
+
 /// A workspace that checks branches later (the TUI) has each status
 /// check the newest ten others and HEAD's and the default branch: the rest
 /// are left for [`Workspace::update_branches`], with what follows (issues).
@@ -2548,7 +2623,15 @@ fn branches_left_unchecked_are_checked_later_unless_they_moved() {
     w.refresh(&r);
     assert_eq!(left(&w), 3);
     w.update_branches([(r.clone(), early)]);
-    assert_eq!((left(&w), unpushed(&w)), (3, Some(10)));
+    // (counted: the ten checked, and any of the three still saying what
+    // their last check did, which ties in the commits' times decide)
+    let carried = w.get(&r).and_then(|e| e.status()).map_or(0, |s| {
+        s.branches
+            .iter()
+            .filter(|b| b.unchecked && b.carried)
+            .count()
+    });
+    assert_eq!((left(&w), unpushed(&w)), (3, Some(10 + carried)));
     // checked now: all of them, and counted
     let now = w.status_reader().branches(&r);
     w.update_branches([(r.clone(), now)]);

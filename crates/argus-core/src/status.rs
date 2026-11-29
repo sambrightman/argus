@@ -67,18 +67,46 @@ pub struct BranchInfo {
     /// exist there yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub own: Option<Tracking>,
-    /// Not checked yet ([`StatusOptions::branches_first`]): only its name,
-    /// tip and whether it's HEAD's are known, and nothing is said of it.
+    /// Not checked yet ([`StatusOptions::branches_first`]): due a check.
+    /// Only its name, tip and whether it's HEAD's are known, and nothing
+    /// is said of it, unless [carried](Self::carried).
     #[serde(skip)]
     pub unchecked: bool,
+    /// Unchecked, but with the answers of its last check, the branch not
+    /// moved since (a refresh in the TUI: see
+    /// [`BranchInfo::carry_from`]): said as they were until its check
+    /// replaces them, so an issue they raise stays meanwhile.
+    #[serde(skip)]
+    pub carried: bool,
 }
 
 impl BranchInfo {
     /// Has commits that exist on no remote we know of. (Being merged into
     /// the default branch doesn't count: that may be only the local one.)
-    /// Not one unchecked: that's not known yet.
+    /// Not one unchecked with nothing carried: that's not known yet.
     pub fn is_unpushed(&self) -> bool {
-        !self.unchecked && self.unpushed.is_none_or(|n| n > 0)
+        self.answered() && self.unpushed.is_none_or(|n| n > 0)
+    }
+
+    /// Whether what it says of itself is known: checked, or carried.
+    pub fn answered(&self) -> bool {
+        !self.unchecked || self.carried
+    }
+
+    /// Unchecked, the answers of `before` (the same branch's, from the
+    /// status before) if it's where it was then (its tip, and HEAD's or
+    /// not) and they were answers: still due its own check.
+    pub fn carry_from(&mut self, before: &BranchInfo) {
+        let unmoved =
+            (&self.name, &self.tip, self.is_head) == (&before.name, &before.tip, before.is_head);
+        if !self.unchecked || !unmoved || !before.answered() {
+            return;
+        }
+        *self = BranchInfo {
+            unchecked: true,
+            carried: true,
+            ..before.clone()
+        };
     }
 
     /// Its changes are in the default branch: merged, or absorbed.
@@ -1272,6 +1300,7 @@ fn branches(
                 unpushed: None,
                 own: None,
                 unchecked: true,
+                carried: false,
             });
             continue;
         }
@@ -1408,6 +1437,7 @@ fn branches(
                     unpushed,
                     own,
                     unchecked: false,
+                    carried: false,
                 })
             },
         )?;

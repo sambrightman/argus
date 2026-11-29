@@ -830,6 +830,7 @@ pub fn simulate(s: &RepoStatus, f: &Fix) -> RepoStatus {
                     unpushed: s.remote.as_ref().map(|_| s.detached_orphans),
                     own: None,
                     unchecked: false,
+                    carried: false,
                 },
             );
             s.head = Head::Branch(name.clone());
@@ -891,6 +892,7 @@ pub fn simulate(s: &RepoStatus, f: &Fix) -> RepoStatus {
                     unpushed: Some(0),
                     own: None,
                     unchecked: false,
+                    carried: false,
                 });
             }
             for b in &mut s.branches {

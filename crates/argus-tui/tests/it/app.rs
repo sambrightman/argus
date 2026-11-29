@@ -12520,7 +12520,8 @@ fn twelve_branches(sb: &Sandbox) {
 
 /// A status leaving branches unchecked asks for them to be checked, and
 /// meanwhile they say they're being checked; checked, they say what they
-/// are. A status with none left asks nothing.
+/// are. Refreshed, they're due again and say what they were, and that
+/// they're being checked. A status with none left asks nothing.
 #[test]
 fn branches_left_unchecked_say_so_until_checked() {
     let (_sb, mut app) = setup_with("", twelve_branches);
@@ -12559,6 +12560,25 @@ fn branches_left_unchecked_say_so_until_checked() {
     );
     app.on_msg(Msg::Branches(c.clone(), reader.branches(&c)));
     assert_eq!(checking(&mut app), 0);
+    // refreshed: due again, each saying what its last check did, then
+    // that it's being checked
+    on_statuses(&mut app, vec![(c.clone(), reader.read(&c))]);
+    assert_eq!(checking(&mut app), 2);
+    let answered = app
+        .rows
+        .iter()
+        .filter(|r| match r {
+            Row::Detail { line, .. } => {
+                line.parts.last().is_some_and(|p| p.1 == "  checking…")
+                    && line
+                        .parts
+                        .iter()
+                        .any(|p| p.1.contains("(no upstream)") || p.1.contains("on no remote"))
+            }
+            _ => false,
+        })
+        .count();
+    assert_eq!(answered, 2, "{:#?}", app.rows);
 }
 
 /// A status that finds files stale has its repo's index refreshed, and

@@ -698,9 +698,9 @@ pub fn details(
                     b.name.clone(),
                 ),
             ];
-            // (none for one unchecked)
+            // (none for one unchecked, unless carried from its last check)
             let unpushed = b.unpushed.filter(|&n| n > 0);
-            if b.unchecked {
+            if !b.answered() {
                 parts.push(styled(Role::Dim, "  checking…"));
             } else {
                 match &b.upstream {
@@ -730,6 +730,10 @@ pub fn details(
                 let ahead = b.upstream.as_ref().filter(|t| !t.gone).map(|t| t.ahead);
                 if let Some(n) = unpushed.filter(|&n| ahead != Some(n)) {
                     parts.push(styled(Role::Dim, format!("  {n} on no remote")));
+                }
+                // (its last check's answers, until this one's)
+                if b.unchecked {
+                    parts.push(styled(Role::Dim, "  checking…"));
                 }
             }
             let pull = match forge {

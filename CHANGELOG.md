@@ -23,6 +23,7 @@ Releasing).
 
 ### Fixed
 
+- In the TUI, a repo needing attention only for an older branch's unpushed commits no longer leaves the list and comes back at each refresh: a refresh left that branch to be checked again after the rows show, and until then counted it for nothing. It now keeps what its last check said (shown as before, "checking…" after it) until checked again, unless it moved.
 - A status no longer compares HEAD with the index when the index's tree cache says they're the same (as git takes it): nothing is staged, and HEAD's trees aren't read. Quicker for every repo, most for big ones; with `-v` the `files` step says so.
 - Statuses read side by side (a scan, a refresh of many repos) no longer each take every core for a big repo, as gix would: with hundreds of repos at once, they mostly waited on each other. Most check their files on one thread, the biggest on their share (see `threading_per_repo`). A repo's status read alone still takes them all.
 - Statuses read their remote branches' and tags' commits from `packed-refs` where it says them (as git writes it, `fully-peeled`), rather than reading each commit: repos with many remote branches are quicker, cold most of all (2,000 remote branches: 4ms to under 1ms with the files cached).

@@ -564,8 +564,15 @@ Two findings:
   (`status::branches_of`) and `Workspace::update_branches` puts them in
   place, unless the branches moved (or HEAD did) since: the newer
   status asks for its own. A status leaving some unchecked keeps the
-  answers it didn't ask for, for that check. The CLI checks every branch
-  at once. Forge requests from the TUI go through a gate as wide as
+  answers it didn't ask for, for that check. A refresh's status leaves
+  them unchecked again, but each one not moved since (its tip, and
+  HEAD's or not) keeps what its last check said, `carried`, said as
+  before with "checking…" after, until the check replaces it
+  (`BranchInfo::carry_from`, in `Entry::set_status`): what's unchecked
+  is due a check, what's unanswered is unknown, and only unknown counts
+  for nothing. Before, an issue a branch raised (unpushed) went at every
+  refresh until the check came back, and with it the repo's row in the
+  list of those needing attention. The CLI checks every branch at once. Forge requests from the TUI go through a gate as wide as
   `concurrency.network`.
 * **A question from the background waits its turn.** A forge's answer or
   a job's end may have something to ask (a renamed repo's remote, an
