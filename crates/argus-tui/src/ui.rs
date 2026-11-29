@@ -204,6 +204,11 @@ fn draw_list(f: &mut Frame, app: &mut App, v: &View, area: Rect) -> Vec<LinkAt> 
         if app.view.show_hidden {
             s.push_str(" · showing hidden · H: hide them");
         }
+        // (the default, by severity, not said)
+        let sort = app.ws.config.ui.sort;
+        if sort != argus_core::config::RepoOrder::Severity {
+            s.push_str(&format!(" · by {}", sort.as_str().replace('_', " ")));
+        }
         if !app.filter.is_empty() {
             s.push_str(&format!(" · filter: {}", app.filter));
         }

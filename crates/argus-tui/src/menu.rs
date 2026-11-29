@@ -373,6 +373,11 @@ impl MenuId {
                     item('G', "rescan roots", Action::Rescan),
                     item('t', "next theme", Action::NextTheme),
                     item('i', "next icon set", Action::NextIcons),
+                    item(
+                        'o',
+                        "next order (severity, folder, path, full name, name)",
+                        Action::NextOrder,
+                    ),
                 ],
             ),
         };

@@ -369,8 +369,14 @@ Two findings:
   in-progress operation, uncommitted changes, unpushed commits, a non-default
   branch, detached HEAD, stashes, a gone upstream, no upstream for the
   current branch, records of worktrees whose folder is gone, or a
-  finished worktree. Sort order: needing attention before clean, then
-  tags' sort points (favourites first), then severity, then amount of change, then name.
+  finished worktree. Sort order, by default (`[ui] sort = "severity"`):
+  needing attention before clean, then tags' sort points (favourites
+  first), then severity, then amount of change, then name. Attention is
+  also the filter (`a`: those needing it, or all); the order is a
+  separate choice (`v o`): by severity, or plainly by the repo folder's
+  own name, the full path, `owner/name` (no remote after) or the repo's
+  own name, ties by path (`workspace::order`). Worktrees and submodules
+  stay under their repo in every order.
 * **Auto-fixes** (planned and shown first, then executed; never destructive:
   the destructive kinds, `abort` and `delete-branches`, are confirmed
   first in the TUI and never chosen automatically):

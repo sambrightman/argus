@@ -550,6 +550,60 @@ pub struct UiConfig {
     /// its details are opened, to show there (GitHub, with the token `gh`
     /// or `GH_TOKEN` gives).
     pub forge_info: bool,
+    /// The order repos are listed in (`v o` cycles it): `severity`, as
+    /// they need it most, `folder` (the repo folder's own name), `path`,
+    /// `full_name` (`owner/name`) or `name` (the repo's own, which may
+    /// differ from its folder's). Which are listed is the filter's
+    /// (`attention_only`); worktrees and submodules stay under their repo.
+    pub sort: RepoOrder,
+}
+
+/// The order repos are listed in ([`UiConfig::sort`]).
+#[derive(
+    Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum RepoOrder {
+    /// Those needing attention first, then by tags' sort points, how much
+    /// is wrong, how much has changed, and name.
+    #[default]
+    Severity,
+    /// By the repo folder's own name.
+    Folder,
+    /// By the full path.
+    Path,
+    /// By `owner/name` (then host); a repo with no remote by its path.
+    FullName,
+    /// By the repo's own name (its remote's, else its folder's).
+    Name,
+}
+
+impl RepoOrder {
+    /// Each, in the order `v o` goes through them.
+    pub const ALL: [RepoOrder; 5] = [
+        RepoOrder::Severity,
+        RepoOrder::Folder,
+        RepoOrder::Path,
+        RepoOrder::FullName,
+        RepoOrder::Name,
+    ];
+
+    /// As the config spells it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RepoOrder::Severity => "severity",
+            RepoOrder::Folder => "folder",
+            RepoOrder::Path => "path",
+            RepoOrder::FullName => "full_name",
+            RepoOrder::Name => "name",
+        }
+    }
+
+    /// The one after (back to the first after the last).
+    pub fn next(self) -> RepoOrder {
+        let at = Self::ALL.iter().position(|o| *o == self).unwrap_or(0);
+        Self::ALL[(at + 1) % Self::ALL.len()]
+    }
 }
 
 #[derive(
@@ -580,6 +634,7 @@ impl Default for UiConfig {
             attention_only: true,
             refine: Refine::All,
             forge_info: true,
+            sort: RepoOrder::Severity,
         }
     }
 }

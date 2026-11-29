@@ -1988,6 +1988,53 @@ fn opening_details_asks_once_for_a_full_describe() {
     assert!(app.act(Action::ExpandAll).is_empty());
 }
 
+/// `v o` goes through the orders repos list in, saving each, the header
+/// saying which unless it's by severity, the default; and the rows follow.
+#[test]
+fn view_menu_cycles_the_repo_order_and_saves_it() {
+    let (_sb, mut app) = setup("");
+    let header = |app: &mut App| render(app, 160, 20).lines().next().unwrap().to_string();
+    assert!(!header(&mut app).contains(" · by "), "{}", header(&mut app));
+    let mut orders = vec![];
+    for _ in 0..5 {
+        app.on_key(key('v'));
+        let fx = app.on_key(key('o'));
+        let value = app.ws.config.ui.sort.as_str().to_string();
+        assert_eq!(
+            fx,
+            [Effect::SaveUi {
+                key: "sort",
+                value: value.clone()
+            }]
+        );
+        let shown = header(&mut app);
+        match value.as_str() {
+            "severity" => assert!(!shown.contains(" · by "), "{shown}"),
+            v => assert!(
+                shown.contains(&format!(" · by {}", v.replace('_', " "))),
+                "{shown}"
+            ),
+        }
+        orders.push(value);
+    }
+    assert_eq!(orders, ["folder", "path", "full_name", "name", "severity"]);
+    // by path: the rows in path order
+    app.ws.config.ui.sort = argus_core::config::RepoOrder::Path;
+    app.rebuild();
+    let paths: Vec<std::path::PathBuf> = app
+        .rows
+        .iter()
+        .filter_map(|r| match r {
+            Row::Repo(i) => Some(app.ws.entries[*i].path.clone()),
+            _ => None,
+        })
+        .collect();
+    let mut sorted = paths.clone();
+    sorted.sort();
+    assert_eq!(paths, sorted);
+    assert!(paths.len() > 1);
+}
+
 #[test]
 fn view_menu_cycles_themes_and_icon_sets_and_saves_them() {
     let (_sb, mut app) = setup("[ui]\ntheme = 'light'\nicons = 'nerd'");

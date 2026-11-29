@@ -2490,6 +2490,36 @@ fn a_parents_submodule_lines_come_from_the_submodules_own_statuses() {
     assert_eq!(line(&shown(&w, &top), "mid"), None, "and gone again");
 }
 
+/// Repos list in the order `[ui] sort` says: by the repo folder's own
+/// name, the full path, `owner/name` (one with no remote after), or the
+/// repo's own name (its remote's, else its folder's); ties by path. Which
+/// are listed is the filter's.
+#[test]
+fn repos_list_in_the_order_asked_for() {
+    let sb = Sandbox::new();
+    sb.remote("zz-org", "aaa");
+    sb.remote("aa-org", "mmm");
+    // folder mmm, named zz-org/aaa; folder zzz, named aa-org/mmm; folder
+    // aaa, no remote: each order a different one
+    let r1 = sb.clone_as_github("zz-org", "aaa", "dev/c/mmm");
+    let r2 = sb.clone_as_github("aa-org", "mmm", "dev/a/zzz");
+    let r3 = sb.init("dev/b/aaa");
+    let order = |sort: &str| -> Vec<std::path::PathBuf> {
+        let w = ws(&sb, &format!("[ui]\nsort = '{sort}'"));
+        w.ordered(ALL)
+            .into_iter()
+            .map(|i| w.entries[i].path.clone())
+            .collect()
+    };
+    let [r1, r2, r3] = [r1, r2, r3].map(|p| p.canonicalize().unwrap());
+    assert_eq!(order("folder"), [r3.clone(), r1.clone(), r2.clone()]);
+    assert_eq!(order("path"), [r2.clone(), r3.clone(), r1.clone()]);
+    assert_eq!(order("full_name"), [r2.clone(), r1.clone(), r3.clone()]);
+    // aaa (zz-org's, then the folder of no remote), mmm
+    assert_eq!(order("name"), [r1.clone(), r3.clone(), r2.clone()]);
+    assert!(Config::parse("[ui]\nsort = 'size'").is_err());
+}
+
 /// A refresh leaves the older branches unchecked again, but each keeps
 /// what its last check said while it's due its next, moved since or not:
 /// an issue it raised (unpushed, here) stays meanwhile, rather than going

@@ -197,6 +197,8 @@ pub enum Action {
     NextTheme,
     /// Next icon set, saved in the config.
     NextIcons,
+    /// Next order to list repos in, saved in the config.
+    NextOrder,
 }
 
 /// Most commits a list unfolds into.
@@ -1879,6 +1881,17 @@ impl App {
                     key: "theme",
                     value,
                 }];
+            }
+            NextOrder => {
+                let ui = &mut self.ws.config.ui;
+                ui.sort = ui.sort.next();
+                let value = ui.sort.as_str().to_string();
+                self.rebuild();
+                self.info(format!(
+                    "repos by {} (saved as [ui] sort)",
+                    value.replace('_', " ")
+                ));
+                return vec![Effect::SaveUi { key: "sort", value }];
             }
             NextIcons => {
                 let ui = &mut self.ws.config.ui;

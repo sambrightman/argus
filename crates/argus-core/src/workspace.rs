@@ -1100,19 +1100,7 @@ impl Workspace {
         let mut top: Vec<usize> = (0..self.entries.len())
             .filter(|&i| is_top(&self.entries[i]))
             .collect();
-        top.sort_by(|&a, &b| {
-            let (a, b) = (&self.entries[a], &self.entries[b]);
-            b.needs_attention()
-                .cmp(&a.needs_attention())
-                .then(b.flags.sort.cmp(&a.flags.sort))
-                .then(b.score().cmp(&a.score()))
-                .then(b.change_count().cmp(&a.change_count()))
-                .then_with(|| {
-                    a.display_name()
-                        .to_lowercase()
-                        .cmp(&b.display_name().to_lowercase())
-                })
-        });
+        top.sort_by(|&a, &b| order(self.config.ui.sort, &self.entries[a], &self.entries[b]));
         let mut out = vec![];
         for t in top {
             let mut fam = vec![];
@@ -1330,6 +1318,42 @@ pub fn in_pool<R: Send>(n: usize, f: impl FnOnce() -> R + Send) -> R {
         Ok(pool) => pool.install(|| here.run(f)),
         Err(_) => f(),
     }
+}
+
+/// Which of `a` and `b` is listed first, in `by` order: ties by path,
+/// so the order is the same every time.
+fn order(by: crate::config::RepoOrder, a: &Entry, b: &Entry) -> std::cmp::Ordering {
+    use crate::config::RepoOrder;
+    let lower = |s: &str| s.to_lowercase();
+    let folder = |e: &Entry| {
+        e.path
+            .file_name()
+            .map_or_else(String::new, |n| lower(&n.to_string_lossy()))
+    };
+    // (`owner/name` then host; no remote: after those that have one, by
+    // what's shown)
+    let full = |e: &Entry| match &e.id {
+        Some(id) => (false, lower(&id.slug()), id.host.clone()),
+        None => (true, lower(&e.display_name()), String::new()),
+    };
+    let name = |e: &Entry| match &e.id {
+        Some(id) => lower(&id.name),
+        None => folder(e),
+    };
+    let by_key = match by {
+        RepoOrder::Severity => b
+            .needs_attention()
+            .cmp(&a.needs_attention())
+            .then(b.flags.sort.cmp(&a.flags.sort))
+            .then(b.score().cmp(&a.score()))
+            .then(b.change_count().cmp(&a.change_count()))
+            .then_with(|| lower(&a.display_name()).cmp(&lower(&b.display_name()))),
+        RepoOrder::Folder => folder(a).cmp(&folder(b)),
+        RepoOrder::Path => std::cmp::Ordering::Equal,
+        RepoOrder::FullName => full(a).cmp(&full(b)),
+        RepoOrder::Name => name(a).cmp(&name(b)).then_with(|| full(a).cmp(&full(b))),
+    };
+    by_key.then_with(|| a.path.cmp(&b.path))
 }
 
 /// Where `p`, named by a parent's status (a stale worktree record if

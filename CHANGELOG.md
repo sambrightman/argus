@@ -11,6 +11,7 @@ Releasing).
 
 ### New
 
+- The TUI lists repos in the order you choose (`v o`, saved as `[ui] sort`): by severity, as before, or by the repo folder's own name, the full path, `owner/name`, or the repo's own name (which may differ from its folder's). The header says which, unless it's by severity; which repos are listed is still the attention filter's (`a`).
 - In the TUI's messages (`v m`), `S` goes through the views the other way from `s`.
 - In the TUI's messages (`v m`), `s` first sorts the tree: each level slowest first (`o` by own time), what took no time after it; then every step slowest first and time by kind, as before. What's folded stays folded.
 - Another view of the messages (`s`, `o`) or another search keeps the cursor on its line where it's shown, else puts it on the slowest (or, as they happened, the newest); it used to go to the bottom every time. By kind, the line it was on before is kept for after, so a whole round of `s` comes back to it.
