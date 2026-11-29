@@ -757,6 +757,11 @@ struct Refs<'r> {
     /// `refs`' positions in name order, for lookups by name (a binary
     /// search: no key copied for each of thousands of refs).
     order: Vec<usize>,
+    /// Where in `refs` the branches, remote branches and tags are, each
+    /// read together.
+    heads: std::ops::Range<usize>,
+    remotes: std::ops::Range<usize>,
+    tags: std::ops::Range<usize>,
     peeled: RefCell<HashMap<usize, Option<gix::ObjectId>>>,
     /// What `packed-refs` says of each ref, by position, where the file
     /// says it's fully peeled: its target and what that peels to.
@@ -770,19 +775,21 @@ impl<'r> Refs<'r> {
     fn read(repo: &'r gix::Repository) -> Result<Self, StatusError> {
         let platform = repo.references().map_err(err)?;
         let mut refs = vec![];
-        for (prefix, strict) in [
-            ("refs/heads/", true),
-            ("refs/remotes/", true),
-            ("refs/tags/", false),
-        ] {
-            for r in platform.prefixed(prefix).map_err(err)? {
-                match r {
-                    Ok(r) => refs.push(r),
-                    Err(e) if strict => return Err(err(e)),
-                    Err(_) => {}
+        let mut read =
+            |prefix: &str, strict: bool| -> Result<std::ops::Range<usize>, StatusError> {
+                let start = refs.len();
+                for r in platform.prefixed(prefix).map_err(err)? {
+                    match r {
+                        Ok(r) => refs.push(r),
+                        Err(e) if strict => return Err(err(e)),
+                        Err(_) => {}
+                    }
                 }
-            }
-        }
+                Ok(start..refs.len())
+            };
+        let heads = read("refs/heads/", true)?;
+        let remotes = read("refs/remotes/", true)?;
+        let tags = read("refs/tags/", false)?;
         // (in name order already, as gix gives them: sorted again only to
         // be sure, which for sorted input is one pass)
         let mut order: Vec<usize> = (0..refs.len()).collect();
@@ -791,6 +798,9 @@ impl<'r> Refs<'r> {
         Ok(Refs {
             refs,
             order,
+            heads,
+            remotes,
+            tags,
             peeled: RefCell::default(),
             packed,
         })
@@ -818,13 +828,19 @@ impl<'r> Refs<'r> {
         self.position(name).is_some()
     }
 
-    /// Indices of the refs under `prefix` (e.g. `refs/heads/`).
-    fn prefixed<'a>(&'a self, prefix: &'a str) -> impl Iterator<Item = usize> + 'a {
-        self.refs
-            .iter()
-            .enumerate()
-            .filter(move |(_, r)| r.name().as_bstr().starts_with(prefix.as_bytes()))
-            .map(|(i, _)| i)
+    /// Positions of the branches (`refs/heads/`).
+    fn heads(&self) -> std::ops::Range<usize> {
+        self.heads.clone()
+    }
+
+    /// Positions of the remote branches (`refs/remotes/`).
+    fn remotes(&self) -> std::ops::Range<usize> {
+        self.remotes.clone()
+    }
+
+    /// Positions of the tags (`refs/tags/`).
+    fn tags(&self) -> std::ops::Range<usize> {
+        self.tags.clone()
     }
 
     /// The object ref `i` leads to, through symbolic refs and tags.
@@ -977,7 +993,7 @@ pub fn status_of(repo: &gix::Repository, opts: StatusOptions) -> Result<RepoStat
     remembered.keep();
     let at_head = match (&head, head_id) {
         (Head::Detached(_), Some(id)) => refs
-            .prefixed("refs/heads/")
+            .heads()
             .filter(|&i| refs.peel_at(i) == Some(id))
             .map(|i| refs.refs[i].name().shorten().to_str_lossy().into_owned())
             .collect(),
@@ -1272,7 +1288,7 @@ fn branches(
         |tips: &Vec<gix::ObjectId>| format!("remote tips: {}", tips.len()),
         || {
             let mut remote_tips: Vec<gix::ObjectId> = vec![];
-            for i in refs.prefixed("refs/remotes/") {
+            for i in refs.remotes() {
                 if let gix::refs::TargetRef::Symbolic(_) = refs.refs[i].target() {
                     continue; // origin/HEAD
                 }
@@ -1285,8 +1301,13 @@ fn branches(
             remote_tips
         },
     );
+    let remote_names: Vec<String> = repo
+        .remote_names()
+        .into_iter()
+        .map(|n| n.to_str_lossy().into_owned())
+        .collect();
     let mut out = vec![];
-    for i in refs.prefixed("refs/heads/") {
+    for i in refs.heads() {
         let full = refs.refs[i].name().to_owned();
         let name = full.shorten().to_str_lossy().into_owned();
         let said = name.clone();
@@ -1397,17 +1418,12 @@ fn branches(
                     all_on_remote |= merged;
                     likely.push(d);
                 }
-                // and a remote branch of the same name
-                let same_name = format!("/{name}");
+                // and a remote branch of the same name, on each remote (by
+                // name: not each remote branch looked at for each branch)
                 likely.extend(
-                    refs.prefixed("refs/remotes/")
-                        .filter(|&i| {
-                            refs.refs[i]
-                                .name()
-                                .as_bstr()
-                                .ends_with(same_name.as_bytes())
-                        })
-                        .filter_map(|i| refs.peel_at(i)),
+                    remote_names
+                        .iter()
+                        .filter_map(|r| refs.peel(&format!("refs/remotes/{r}/{name}"))),
                 );
                 let unpushed = if remote_tips.is_empty() {
                     None
@@ -1460,7 +1476,7 @@ fn checked_first(
 ) -> std::collections::HashSet<usize> {
     let mut first = std::collections::HashSet::new();
     let mut rest = vec![];
-    for i in refs.prefixed("refs/heads/") {
+    for i in refs.heads() {
         let name = refs.refs[i].name().shorten();
         if always.iter().flatten().any(|a| name == a.as_bytes()) {
             first.insert(i);
@@ -2156,7 +2172,7 @@ fn head_tags(repo: &gix::Repository, refs: &Refs, head: Option<gix::ObjectId>) -
         return vec![];
     };
     let mut found: Vec<(bool, String)> = vec![];
-    for i in refs.prefixed("refs/tags/") {
+    for i in refs.tags() {
         let r = &refs.refs[i];
         let gix::refs::Target::Object(target) = r.inner().target.clone() else {
             continue;
@@ -2195,7 +2211,7 @@ fn described() -> &'static std::sync::Mutex<Described> {
 fn tags_fingerprint(refs: &Refs) -> (std::collections::HashSet<gix::ObjectId>, u64) {
     use std::hash::{Hash, Hasher};
     let mut tags: Vec<(String, gix::ObjectId)> = refs
-        .prefixed("refs/tags/")
+        .tags()
         .filter_map(|i| Some((refs.refs[i].name().as_bstr().to_string(), refs.peel_at(i)?)))
         .collect();
     tags.sort();
@@ -2339,14 +2355,11 @@ fn detached_orphans(
     };
     let mut tips = vec![];
     // not every ref: stash commits have HEAD as a parent and would hide everything
-    for prefix in ["refs/heads/", "refs/remotes/", "refs/tags/"] {
-        tips.extend(refs.prefixed(prefix).filter_map(|i| refs.peel_at(i)));
+    for at in [refs.heads(), refs.remotes(), refs.tags()] {
+        tips.extend(at.filter_map(|i| refs.peel_at(i)));
     }
     // HEAD is likeliest to have been left on a branch's history
-    let branches: Vec<gix::ObjectId> = refs
-        .prefixed("refs/heads/")
-        .filter_map(|i| refs.peel_at(i))
-        .collect();
+    let branches: Vec<gix::ObjectId> = refs.heads().filter_map(|i| refs.peel_at(i)).collect();
     let counted = crate::reach::exclusive(repo, head, &branches, &tips, remembered).map_err(err)?;
     Ok(counted.n)
 }

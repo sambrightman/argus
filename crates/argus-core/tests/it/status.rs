@@ -1630,6 +1630,61 @@ fn files_said(f: impl FnOnce()) -> Vec<String> {
     got.lock().unwrap().clone()
 }
 
+/// A branch's commits are looked for first on the remote branches of the
+/// same name, on each remote: `origin/feat` for `feat` (pushed, no
+/// upstream set), not `origin/team/feat2` for `feat2`, a branch of
+/// another name that only ends the same.
+#[test]
+fn a_branch_is_looked_for_first_on_its_same_named_remote_branches() {
+    use std::sync::{Arc, Mutex};
+    let sb = Sandbox::new();
+    sb.remote("acme", "w");
+    let r = sb.clone_as_github("acme", "w", "dev/w");
+    // each a commit behind what was pushed (so its tip is no remote
+    // branch's, and the likely ones are looked in)
+    git(&r, &["switch", "-q", "-c", "feat"]);
+    write(&r, "f", "feat\n");
+    commit(&r, "feat");
+    write(&r, "f", "more\n");
+    commit(&r, "more");
+    git(&r, &["push", "-q", "origin", "feat"]);
+    git(&r, &["reset", "-q", "--hard", "HEAD~1"]);
+    git(&r, &["switch", "-q", "-c", "feat2", "main"]);
+    write(&r, "g", "feat2\n");
+    commit(&r, "feat2");
+    write(&r, "g", "more\n");
+    commit(&r, "more");
+    git(&r, &["push", "-q", "origin", "feat2:team/feat2"]);
+    git(&r, &["reset", "-q", "--hard", "HEAD~1"]);
+    git(&r, &["fetch", "-q", "origin"]);
+    git(&r, &["switch", "-q", "main"]);
+    let got: Arc<Mutex<Vec<String>>> = Arc::default();
+    let into = got.clone();
+    argus_core::trace::set_sink(Some((
+        argus_core::trace::Form::Each,
+        Arc::new(move |s: argus_core::trace::Step| {
+            if s.what.contains("unpushed: ") {
+                into.lock().unwrap().push(s.what);
+            }
+        }),
+    )));
+    let s = st(&r);
+    argus_core::trace::set_sink(None);
+    let got = got.lock().unwrap().clone();
+    let said = |b: &str| {
+        let at = format!("branch {b} in ");
+        got.iter()
+            .find(|w| w.starts_with(&at))
+            .cloned()
+            .unwrap_or_else(|| panic!("{b} in {got:#?}"))
+    };
+    let likely = "unpushed: 0, on the likely remote branches";
+    assert!(said("feat").ends_with(likely), "{}", said("feat"));
+    assert!(!said("feat2").ends_with(likely), "{}", said("feat2"));
+    let unpushed = |b: &str| s.branches.iter().find(|i| i.name == b).unwrap().unpushed;
+    assert_eq!((unpushed("feat"), unpushed("feat2")), (Some(0), Some(0)));
+}
+
 /// Where the index's tree cache says it's HEAD's tree, all of it, nothing
 /// is staged, and HEAD isn't compared with the index, as git does; where
 /// it doesn't (HEAD moved, or an entry changed since), they're compared.
