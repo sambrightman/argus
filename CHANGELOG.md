@@ -25,6 +25,7 @@ Releasing).
 
 ### Fixed
 
+- A worktree whose folder was deleted (one in `/tmp`, say, after a reboot) while its repo keeps its record stays listed, saying it's gone, until the record is pruned: it used to leave the list at every other refresh and come back with its repo's next status. Starting a shell, an editor or the git UI in it says it's gone, rather than the shell failing (`/bin/bash: No such file or directory`).
 - In the TUI, `g` refreshes every time: a second `g` was taken as `gg` (to the top) however long after the first, so every other press went to the top instead of refreshing. `gg` now needs the second `g` within half a second.
 - The TUI no longer crashes (`index out of bounds` in `app.rs`) when a repo listed before the cursor's leaves the list: dropped after its folder went (its status failing twice), dropped with `D`, or missing from a rescan. Where the cursor was was worked out from the rows as they were, against the repos as they are.
 - A repo that couldn't be read says why: an error kept only its first line, as `does not appear to be a git repository`, leaving out its cause (`Missing HEAD at ".git/HEAD"`, or a file that couldn't be opened). Its row still says the error in short; its details say each cause under it, indented; with `-v`, its status says `failed:` and the error in short.

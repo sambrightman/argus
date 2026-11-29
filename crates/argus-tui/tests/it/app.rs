@@ -12871,6 +12871,43 @@ fn a_scan_with_fewer_repos_keeps_the_cursor_on_its_repo() {
     assert_eq!(app.ws.entries[i].path, f);
 }
 
+/// A worktree whose folder is gone (its record kept) has nothing to open
+/// a shell, an editor or a git UI in: each says so rather than starting
+/// in a folder that isn't there.
+#[test]
+fn nothing_opens_in_a_gone_worktree() {
+    let (sb, mut app) = setup_with("[tools]\ngit_ui = 'true'", |sb| {
+        let base = sb.path("").canonicalize().unwrap();
+        let wt = base.join("tmp/wt");
+        git(
+            &sb.path("dev/clean"),
+            &["worktree", "add", "-q", "-b", "w", wt.to_str().unwrap()],
+        );
+        std::fs::remove_dir_all(&wt).unwrap();
+    });
+    let wt = sb.path("").canonicalize().unwrap().join("tmp/wt");
+    app.cursor = app
+        .rows
+        .iter()
+        .position(|r| matches!(r, Row::Repo(i) if app.ws.entries[*i].path == wt))
+        .unwrap_or_else(|| panic!("{:?}", names(&app)));
+    for a in [Action::Shell, Action::Editor, Action::GitUi] {
+        let fx = app.act(a);
+        assert!(
+            !fx.iter().any(|e| matches!(e, Effect::Suspend { .. })),
+            "{fx:?}"
+        );
+        let said = &app.message.as_ref().unwrap().0;
+        assert!(said.contains("is gone"), "{said}");
+    }
+    // inverse: a repo that's there opens
+    app.cursor = 0;
+    assert!(matches!(
+        app.act(Action::Shell).as_slice(),
+        [Effect::Suspend { .. }]
+    ));
+}
+
 /// A status that finds files stale has its repo's index refreshed, and
 /// only its: another repo found stale before isn't refreshed again for
 /// it, and one found with none stale isn't refreshed at all.

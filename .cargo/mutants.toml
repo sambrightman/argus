@@ -43,4 +43,7 @@ exclude_re = [
     # right; `performance_cores_agree_with_sysctl` checks it on Apple
     # silicon, and `fastest_kind` (tested everywhere) decides
     'crates/argus-core/src/config\.rs:\d+:\d+: replace performance_cores -> Option<usize> with ',
+    # the second `g` within half a second or at it: they differ only at
+    # exactly 500ms, to the nanosecond, which no keypress or test hits
+    'crates/argus-tui/src/app\.rs:\d+:\d+: replace < with <= in App::normal_key$',
 ]

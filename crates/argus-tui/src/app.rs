@@ -2233,6 +2233,15 @@ impl App {
                 }
                 return self.flags_changed();
             }
+            Shell | GitUi | Editor if self.current_is_gone() => {
+                let at = self
+                    .current()
+                    .map(|e| argus_core::paths::contract_tilde(&e.path))
+                    .unwrap_or_default();
+                return self.not_applicable(&format!(
+                    "{at} is gone: nothing to open there (a worktree's record: prune it from its repo)"
+                ));
+            }
             Shell => {
                 if let Some(e) = self.current() {
                     let shell = self
@@ -3275,6 +3284,12 @@ impl App {
         let main = e.parent.as_ref()?;
         let s = self.ws.get(main)?.status()?;
         s.stale_worktrees.contains(&e.path).then(|| main.clone())
+    }
+
+    /// Whether the repo under the cursor's folder is gone.
+    fn current_is_gone(&self) -> bool {
+        self.current()
+            .is_some_and(|e| e.path.symlink_metadata().is_err())
     }
 
     /// Gone (unreadable, its folder missing) with no record to prune: one

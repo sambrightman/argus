@@ -756,6 +756,17 @@ impl Workspace {
         self.update_status(path, r);
     }
 
+    /// Whether entry `i`'s parent's status names it as a stale worktree
+    /// record: a worktree whose folder is gone, still on record.
+    fn stale_record(&self, i: usize) -> bool {
+        let e = &self.entries[i];
+        e.parent
+            .as_ref()
+            .and_then(|p| self.get(p))
+            .and_then(|p| p.status())
+            .is_some_and(|s| s.stale_worktrees.contains(&e.path))
+    }
+
     /// Apply a status computed elsewhere (e.g. on a worker thread).
     /// A repo whose folder is gone (deleted outside argus) shows its error
     /// once: it leaves the list when it was gone at the last refresh too.
@@ -777,7 +788,15 @@ impl Workspace {
             let Some(&i) = at.get(&path) else {
                 continue;
             };
-            if r.is_err() && path.symlink_metadata().is_err() && self.entries[i].error().is_some() {
+            // gone at two statuses running: dropped, unless its main repo
+            // still has a record of it as a worktree (its row says it's
+            // gone until that's pruned; dropping it, the main's next status
+            // brought it back, and so on)
+            if r.is_err()
+                && path.symlink_metadata().is_err()
+                && self.entries[i].error().is_some()
+                && !self.stale_record(i)
+            {
                 gone.push(i);
             } else {
                 self.entries[i].set_status(r, &ids);

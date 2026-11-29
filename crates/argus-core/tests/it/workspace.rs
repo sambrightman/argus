@@ -2495,6 +2495,40 @@ fn a_parents_submodule_lines_come_from_the_submodules_own_statuses() {
     assert_eq!(line(&shown(&w, &top), "mid"), None, "and gone again");
 }
 
+/// A worktree whose folder was deleted (one in `/tmp`, after a reboot)
+/// while its main repo keeps the record stays listed, refresh after
+/// refresh, its row saying it's gone; once the record's pruned, it goes
+/// (it used to go at every other refresh and come back with the main's).
+#[test]
+fn a_stale_worktree_record_stays_listed_until_pruned() {
+    let sb = Sandbox::new();
+    let r = sb.init("dev/r");
+    commit(&r, "one");
+    let base = sb.path("").canonicalize().unwrap();
+    let wt = base.join("tmp/wt");
+    git(
+        &r,
+        &["worktree", "add", "-q", "-b", "w", wt.to_str().unwrap()],
+    );
+    let r = r.canonicalize().unwrap();
+    let mut w = ws(&sb, "");
+    assert!(w.get(&wt).is_some(), "listed while there");
+    std::fs::remove_dir_all(&wt).unwrap();
+    for n in 0..4 {
+        w.refresh(&r);
+        w.refresh(&wt);
+        let e = w
+            .get(&wt)
+            .unwrap_or_else(|| panic!("dropped at refresh {n}"));
+        assert!(e.error().is_some());
+    }
+    git(&r, &["worktree", "prune"]);
+    w.refresh(&r);
+    w.refresh(&wt);
+    w.refresh(&wt);
+    assert!(w.get(&wt).is_none(), "its record pruned: dropped");
+}
+
 /// Repos list in the order `[ui] sort` says: by the repo folder's own
 /// name, the full path, `owner/name` (one with no remote after), or the
 /// repo's own name (its remote's, else its folder's); ties by path. Which
