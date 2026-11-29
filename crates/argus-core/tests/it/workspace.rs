@@ -2489,12 +2489,12 @@ fn a_parents_submodule_lines_come_from_the_submodules_own_statuses() {
 }
 
 /// A refresh leaves the older branches unchecked again, but each keeps
-/// what its last check said while it's due its next, unless it moved:
+/// what its last check said while it's due its next, moved since or not:
 /// an issue it raised (unpushed, here) stays meanwhile, rather than going
 /// until the check comes back (and the repo's row with it, in the TUI's
 /// list of those needing attention).
 #[test]
-fn a_refresh_keeps_an_unmoved_branchs_last_check_until_the_next() {
+fn a_refresh_keeps_a_branchs_last_check_until_the_next() {
     let sb = Sandbox::new();
     sb.remote("acme", "w");
     let r = sb.clone_as_github("acme", "w", "dev/w");
@@ -2535,20 +2535,24 @@ fn a_refresh_keeps_an_unmoved_branchs_last_check_until_the_next() {
     w.refresh(&r);
     assert_eq!((left(&w), unpushed(&w)), ((2, 2), Some(12)));
     assert_eq!(w.unchecked(), std::slice::from_ref(&r), "still to check");
-    // one moved (to the other's commit, so still among the oldest), the
-    // repo refreshed: its answer is no longer its, the other's kept
-    git(&r, &["branch", "-f", "b00", "b01"]);
+    // one moved, to a commit older than any (so still left unchecked),
+    // the repo refreshed: its last answer kept until checked all the same,
+    // with its new tip
+    git(&r, &["switch", "-q", "-c", "older", "main"]);
+    write(&r, "g", "older\n");
+    commit_at(&r, "older", "2019-01-01T12:00:00");
+    let older = git(&r, &["rev-parse", "HEAD"]).trim().to_string();
+    git(&r, &["switch", "-q", "main"]);
+    git(&r, &["branch", "-q", "-D", "older"]);
+    let before = w.get(&r).unwrap().status().unwrap().branches.clone();
+    let before = before.iter().find(|b| b.name == "b00").unwrap().clone();
+    git(&r, &["branch", "-f", "b00", &older]);
     w.refresh(&r);
-    let carried = |w: &Workspace| -> Vec<(String, bool)> {
-        let s = w.get(&r).unwrap().status().unwrap();
-        let due = s.branches.iter().filter(|b| b.unchecked);
-        due.map(|b| (b.name.clone(), b.carried)).collect()
-    };
-    assert_eq!(
-        carried(&w),
-        [("b00".to_string(), false), ("b01".to_string(), true)]
-    );
-    assert_eq!(unpushed(&w), Some(11), "b00 not known, b01 as it was");
+    let s = w.get(&r).unwrap().status().unwrap();
+    let b00 = s.branches.iter().find(|b| b.name == "b00").unwrap();
+    assert_eq!((&b00.tip, b00.unchecked, b00.carried), (&older, true, true));
+    assert_eq!(b00.unpushed, before.unpushed, "as its last check said");
+    assert_eq!(unpushed(&w), Some(12));
     let now = w.status_reader().branches(&r);
     w.update_branches([(r.clone(), now)]);
     assert_eq!((left(&w), unpushed(&w)), ((0, 0), Some(12)));

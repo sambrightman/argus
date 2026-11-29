@@ -790,6 +790,10 @@ pub struct App {
     /// The stash switches for this session.
     pub stash: StashConfig,
     pub running: HashMap<PathBuf, String>,
+    /// For each repo, its statuses and branch checks asked for and not in
+    /// yet: while any are, it shows as being refreshed (what it showed
+    /// stays until they're in). See [`Self::awaiting`].
+    refreshing: HashMap<PathBuf, usize>,
     /// Auto-fixes still running from the last auto-fix action, and what
     /// the first did, to say what's done.
     auto_fixes: (usize, String),
@@ -864,6 +868,7 @@ impl App {
             unfold_cache: HashMap::new(),
             stash,
             running: HashMap::new(),
+            refreshing: HashMap::new(),
             auto_fixes: (0, String::new()),
             chains: HashMap::new(),
             forge: HashMap::new(),
@@ -5702,6 +5707,39 @@ impl App {
         fx
     }
 
+    /// `e` about to be carried out: a status or a branch check asked for
+    /// a repo is awaited, its row showing it's being refreshed until it's
+    /// in ([`Self::on_statuses`], [`Self::on_branches`]).
+    pub fn awaiting(&mut self, e: &Effect) {
+        if let Effect::Refresh(paths) | Effect::CheckBranches(paths) = e {
+            for p in paths {
+                *self.refreshing.entry(p.clone()).or_default() += 1;
+            }
+        }
+    }
+
+    /// Whether `path`'s status or branch check is awaited.
+    pub fn is_refreshing(&self, path: &Path) -> bool {
+        self.refreshing.contains_key(path)
+    }
+
+    /// Whether any repo's status or branch check is awaited.
+    pub fn any_refreshing(&self) -> bool {
+        !self.refreshing.is_empty()
+    }
+
+    /// One awaited for each of `paths` is in.
+    fn arrived<'a>(&mut self, paths: impl IntoIterator<Item = &'a PathBuf>) {
+        for p in paths {
+            if let Some(n) = self.refreshing.get_mut(p) {
+                *n -= 1;
+                if *n == 0 {
+                    self.refreshing.remove(p);
+                }
+            }
+        }
+    }
+
     /// Statuses that arrived together (a refresh of every repo brings one
     /// each): all applied, then the rows rebuilt once for the lot.
     pub fn on_statuses(
@@ -5711,6 +5749,7 @@ impl App {
         if batch.is_empty() {
             return vec![];
         }
+        self.arrived(batch.iter().map(|(p, _)| p));
         let mut fx = self.statuses(batch);
         fx.extend(self.start_queued());
         self.show_waiting();
@@ -5725,6 +5764,7 @@ impl App {
         if batch.is_empty() {
             return;
         }
+        self.arrived(batch.iter().map(|(p, _)| p));
         self.ws.update_branches(batch);
         self.rebuild();
     }

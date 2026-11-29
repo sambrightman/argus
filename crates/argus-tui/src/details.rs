@@ -698,11 +698,10 @@ pub fn details(
                     b.name.clone(),
                 ),
             ];
-            // (none for one unchecked, unless carried from its last check)
+            // (nothing more for one never checked: its repo's row says it's
+            // being refreshed; one carried says what its last check did)
             let unpushed = b.unpushed.filter(|&n| n > 0);
-            if !b.answered() {
-                parts.push(styled(Role::Dim, "  checking…"));
-            } else {
+            if b.answered() {
                 match &b.upstream {
                     Some(t) if t.gone => {
                         parts.push(styled(Role::Warning, format!("  {} gone", t.name)))
@@ -730,10 +729,6 @@ pub fn details(
                 let ahead = b.upstream.as_ref().filter(|t| !t.gone).map(|t| t.ahead);
                 if let Some(n) = unpushed.filter(|&n| ahead != Some(n)) {
                     parts.push(styled(Role::Dim, format!("  {n} on no remote")));
-                }
-                // (its last check's answers, until this one's)
-                if b.unchecked {
-                    parts.push(styled(Role::Dim, "  checking…"));
                 }
             }
             let pull = match forge {

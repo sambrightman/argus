@@ -12519,11 +12519,12 @@ fn twelve_branches(sb: &Sandbox) {
 }
 
 /// A status leaving branches unchecked asks for them to be checked, and
-/// meanwhile they say they're being checked; checked, they say what they
-/// are. Refreshed, they're due again and say what they were, and that
-/// they're being checked. A status with none left asks nothing.
+/// meanwhile the repo shows it's being refreshed and they say nothing but
+/// their names; checked, they say what they are and the refresh is done.
+/// Refreshed, they're due again and say what their last check did until
+/// then. A status with none left asks nothing.
 #[test]
-fn branches_left_unchecked_say_so_until_checked() {
+fn branches_left_unchecked_are_shown_as_refreshing_until_checked() {
     let (_sb, mut app) = setup_with("", twelve_branches);
     app.ws.check_branches_later();
     let at = |app: &App, name: &str| {
@@ -12536,49 +12537,87 @@ fn branches_left_unchecked_say_so_until_checked() {
             .clone()
     };
     let (c, d) = (at(&app, "clean"), at(&app, "dirty"));
+    // a branch never checked, older than any (so left unchecked): the
+    // others were checked by the scan, so say their last answers
+    git(&c, &["switch", "-q", "-c", "b99", "main"]);
+    write(&c, "g", "older\n");
+    argus_core::testkit::commit_at(&c, "older", "2019-01-01T12:00:00");
+    git(&c, &["switch", "-q", "main"]);
     let reader = app.ws.status_reader();
+    let refresh = Effect::Refresh(vec![c.clone()]);
+    app.awaiting(&refresh);
+    assert!(app.is_refreshing(&c));
     let fx = on_statuses(&mut app, vec![(c.clone(), reader.read(&c))]);
+    let check = Effect::CheckBranches(vec![c.clone()]);
+    assert!(fx.contains(&check), "{fx:?}");
     assert!(
-        fx.contains(&Effect::CheckBranches(vec![c.clone()])),
-        "{fx:?}"
+        !app.is_refreshing(&c),
+        "the status in, the check not asked yet"
     );
-    let checking = |app: &mut App| {
+    app.awaiting(&check);
+    assert!(app.is_refreshing(&c), "its branches awaited");
+    // branch lines (`b03`…) saying nothing but their names
+    let bare = |app: &mut App| {
         cursor_on_detail(app, "clean", "branches");
         app.rows
             .iter()
             .filter(|r| match r {
-                Row::Detail { line, .. } => line.parts.iter().any(|p| p.1 == "  checking…"),
+                Row::Detail { line, .. } => {
+                    line.parts.len() == 2
+                        && line.parts[1].1.starts_with('b')
+                        && line.parts[1].1[1..].chars().all(|c| c.is_ascii_digit())
+                }
                 _ => false,
             })
             .count()
     };
-    assert_eq!(checking(&mut app), 2);
+    assert_eq!(bare(&mut app), 1, "b99");
+    assert!(
+        !app.rows.iter().any(|r| match r {
+            Row::Detail { line, .. } => line.parts.iter().any(|p| p.1.contains("checking")),
+            _ => false,
+        }),
+        "the repo's row says it, not each branch"
+    );
     let fx = on_statuses(&mut app, vec![(d.clone(), reader.read(&d))]);
     assert!(
         !fx.iter().any(|e| matches!(e, Effect::CheckBranches(_))),
         "{fx:?}"
     );
     app.on_msg(Msg::Branches(c.clone(), reader.branches(&c)));
-    assert_eq!(checking(&mut app), 0);
-    // refreshed: due again, each saying what its last check did, then
-    // that it's being checked
+    assert_eq!(bare(&mut app), 0);
+    assert!(!app.is_refreshing(&c));
+    // refreshed: due again, each saying what its last check did
+    app.awaiting(&refresh);
     on_statuses(&mut app, vec![(c.clone(), reader.read(&c))]);
-    assert_eq!(checking(&mut app), 2);
-    let answered = app
-        .rows
+    app.awaiting(&check);
+    assert_eq!(bare(&mut app), 0, "{:#?}", app.rows);
+    assert!(app.is_refreshing(&c));
+    app.on_msg(Msg::Branches(c.clone(), reader.branches(&c)));
+    assert!(!app.is_refreshing(&c));
+}
+
+/// Two refreshes of a repo asked for at once: it shows as refreshing
+/// until both are in, not just the first.
+#[test]
+fn a_repo_refreshed_twice_is_refreshing_until_both_are_in() {
+    let (_sb, mut app) = setup_with("", |_| {});
+    let c = app
+        .ws
+        .entries
         .iter()
-        .filter(|r| match r {
-            Row::Detail { line, .. } => {
-                line.parts.last().is_some_and(|p| p.1 == "  checking…")
-                    && line
-                        .parts
-                        .iter()
-                        .any(|p| p.1.contains("(no upstream)") || p.1.contains("on no remote"))
-            }
-            _ => false,
-        })
-        .count();
-    assert_eq!(answered, 2, "{:#?}", app.rows);
+        .find(|e| e.path.ends_with("clean"))
+        .unwrap()
+        .path
+        .clone();
+    let reader = app.ws.status_reader();
+    let refresh = Effect::Refresh(vec![c.clone()]);
+    app.awaiting(&refresh);
+    app.awaiting(&refresh);
+    on_statuses(&mut app, vec![(c.clone(), reader.read(&c))]);
+    assert!(app.is_refreshing(&c), "one still to come");
+    on_statuses(&mut app, vec![(c.clone(), reader.read(&c))]);
+    assert!(!app.is_refreshing(&c) && !app.any_refreshing());
 }
 
 /// A status that finds files stale has its repo's index refreshed, and

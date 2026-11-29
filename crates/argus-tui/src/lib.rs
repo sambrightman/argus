@@ -120,7 +120,7 @@ pub fn run(mut ws: Workspace, opts: Options) -> Result<(), Error> {
                 app.report_error(format!("a background task failed (a bug): {what}"));
                 dirty = true;
             }
-            let busy = app.scanning || !app.running.is_empty();
+            let busy = app.scanning || !app.running.is_empty() || app.any_refreshing();
             // (the spinner turns at its own pace however often results
             // are looked for)
             if dirty || (busy && drawn.elapsed() >= SPIN) {
@@ -514,6 +514,7 @@ impl Runtime {
     /// Carry out `e` and what follows from it. Suspending needs the
     /// terminal: it's returned to the caller.
     pub fn exec(&mut self, app: &mut App, e: Effect) -> Vec<Effect> {
+        app.awaiting(&e);
         match e {
             Effect::Quit => app.quit = true,
             Effect::SaveTags(before) => {

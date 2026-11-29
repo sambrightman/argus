@@ -124,9 +124,9 @@ impl Entry {
     }
 
     fn set_status(&mut self, mut st: Result<RepoStatus, String>, ids: &LocalForges) {
-        // a branch left unchecked keeps what its last check said, where it
-        // hasn't moved since, until checked again: else an issue it raised
-        // went (and the repo's row, shown for it) until then
+        // a branch left unchecked keeps what its last check said until
+        // checked again, as the repo shows it's being refreshed: else an
+        // issue it raised went (and the repo's row, shown for it) until then
         if let (Ok(new), Some(Ok(old))) = (&mut st, &self.status) {
             for b in new.branches.iter_mut().filter(|b| b.unchecked) {
                 if let Some(before) = old.branches.iter().find(|o| o.name == b.name) {

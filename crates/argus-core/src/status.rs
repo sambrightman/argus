@@ -72,10 +72,10 @@ pub struct BranchInfo {
     /// is said of it, unless [carried](Self::carried).
     #[serde(skip)]
     pub unchecked: bool,
-    /// Unchecked, but with the answers of its last check, the branch not
-    /// moved since (a refresh in the TUI: see
-    /// [`BranchInfo::carry_from`]): said as they were until its check
-    /// replaces them, so an issue they raise stays meanwhile.
+    /// Unchecked, but with the answers of its last check (a refresh in the
+    /// TUI: see [`BranchInfo::carry_from`]): said as they were until its
+    /// check replaces them, so an issue they raise stays meanwhile, as the
+    /// repo shows it's being refreshed.
     #[serde(skip)]
     pub carried: bool,
 }
@@ -94,15 +94,18 @@ impl BranchInfo {
     }
 
     /// Unchecked, the answers of `before` (the same branch's, from the
-    /// status before) if it's where it was then (its tip, and HEAD's or
-    /// not) and they were answers: still due its own check.
+    /// status before) if they were answers, its own name, tip and whether
+    /// it's HEAD's kept: still due its own check. Moved since or not, they
+    /// stand until that check says otherwise, as the whole repo's status
+    /// does until its refresh is in.
     pub fn carry_from(&mut self, before: &BranchInfo) {
-        let unmoved =
-            (&self.name, &self.tip, self.is_head) == (&before.name, &before.tip, before.is_head);
-        if !self.unchecked || !unmoved || !before.answered() {
+        if !self.unchecked || !before.answered() {
             return;
         }
         *self = BranchInfo {
+            name: std::mem::take(&mut self.name),
+            tip: std::mem::take(&mut self.tip),
+            is_head: self.is_head,
             unchecked: true,
             carried: true,
             ..before.clone()

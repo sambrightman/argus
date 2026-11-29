@@ -564,15 +564,20 @@ Two findings:
   (`status::branches_of`) and `Workspace::update_branches` puts them in
   place, unless the branches moved (or HEAD did) since: the newer
   status asks for its own. A status leaving some unchecked keeps the
-  answers it didn't ask for, for that check. A refresh's status leaves
-  them unchecked again, but each one not moved since (its tip, and
-  HEAD's or not) keeps what its last check said, `carried`, said as
-  before with "checking…" after, until the check replaces it
-  (`BranchInfo::carry_from`, in `Entry::set_status`): what's unchecked
-  is due a check, what's unanswered is unknown, and only unknown counts
-  for nothing. Before, an issue a branch raised (unpushed) went at every
-  refresh until the check came back, and with it the repo's row in the
-  list of those needing attention. The CLI checks every branch at once. Forge requests from the TUI go through a gate as wide as
+  answers it didn't ask for, for that check.
+  A repo being refreshed keeps what it showed until its refresh is in:
+  its row shows the spinner from when its status or its branch check is
+  asked for until both are in (`App::awaiting`, counted, so a second
+  refresh asked for meanwhile is waited for too). What comes first, the
+  status, is shown at once; its branches left for the check keep what
+  their last check said, `carried`, moved since or not, until the check
+  replaces it (`BranchInfo::carry_from`, in `Entry::set_status`): what's
+  unchecked is due a check, what's unanswered is unknown, and only
+  unknown counts for nothing. A branch never checked shows only its
+  name meanwhile. Before, an issue a branch raised (unpushed) went at
+  every refresh until the check came back, and with it the repo's row in
+  the list of those needing attention. The CLI checks every branch at
+  once. Forge requests from the TUI go through a gate as wide as
   `concurrency.network`.
 * **A question from the background waits its turn.** A forge's answer or
   a job's end may have something to ask (a renamed repo's remote, an

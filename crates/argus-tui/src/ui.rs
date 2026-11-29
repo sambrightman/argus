@@ -449,15 +449,18 @@ fn repo_line<'a>(
     let marked = app.marked.contains(&e.path);
     // first what's marked in its details (seen here even when they're
     // folded): all its changes, or some
-    spans.push(if app.running.contains_key(&e.path) {
-        Span::styled(v.icons.spin(v.tick).to_string(), t.ui(Ui::Running))
-    } else {
-        match app.repo_marked(&e.path) {
-            Marked::Wholly => Span::styled(v.icons.marked.to_string(), t.ui(Ui::Marked)),
-            Marked::Partly => Span::styled(v.icons.partly_marked.to_string(), t.ui(Ui::Marked)),
-            Marked::No => Span::raw(" "),
-        }
-    });
+    // (a job running in it, or its refresh not all in yet)
+    spans.push(
+        if app.running.contains_key(&e.path) || app.is_refreshing(&e.path) {
+            Span::styled(v.icons.spin(v.tick).to_string(), t.ui(Ui::Running))
+        } else {
+            match app.repo_marked(&e.path) {
+                Marked::Wholly => Span::styled(v.icons.marked.to_string(), t.ui(Ui::Marked)),
+                Marked::Partly => Span::styled(v.icons.partly_marked.to_string(), t.ui(Ui::Marked)),
+                Marked::No => Span::raw(" "),
+            }
+        },
+    );
     // flags, in a column as wide as the most of them; then the repo's own
     // mark, before its name
     let tags = app.ws.config.tag_icons();
