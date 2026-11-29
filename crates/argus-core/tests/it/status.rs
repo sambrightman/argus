@@ -416,6 +416,99 @@ fn submodules_are_checked_out_where_their_git_is() {
     assert_eq!(st(&r).submodules, Vec::<std::path::PathBuf>::new());
 }
 
+/// The submodules are read from `.gitmodules` where git reads it: the
+/// work tree's, else (deleted) the index's, else (that deletion staged)
+/// HEAD's; and not through a symbolic link, which could bring in a file
+/// from anywhere.
+#[test]
+fn submodules_are_read_from_gitmodules_where_git_reads_it() {
+    let sb = Sandbox::new();
+    let lib = sb.init("lib");
+    let r = sb.init("r");
+    git(
+        &r,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            lib.to_str().unwrap(),
+            "a",
+        ],
+    );
+    commit(&r, "sub");
+    let want = vec![r.join("a")];
+    assert_eq!(st(&r).submodules, want, "the work tree's");
+    std::fs::remove_file(r.join(".gitmodules")).unwrap();
+    assert_eq!(st(&r).submodules, want, "the index's");
+    git(&r, &["rm", "-q", "--cached", ".gitmodules"]);
+    assert_eq!(st(&r).submodules, want, "HEAD's");
+    git(&r, &["reset", "-q"]);
+    let elsewhere = sb.path("elsewhere.gitmodules");
+    std::fs::write(&elsewhere, "").unwrap();
+    std::os::unix::fs::symlink(&elsewhere, r.join(".gitmodules")).unwrap();
+    assert_eq!(st(&r).submodules, want, "the index's, not the link's");
+}
+
+/// A submodule's `ignore` is `.gitmodules`', unless the parent's config
+/// says otherwise.
+#[test]
+fn a_submodules_ignore_is_the_parents_config_over_gitmodules() {
+    use gix::submodule::config::Ignore;
+    let sb = Sandbox::new();
+    let lib = sb.init("lib");
+    let r = sb.init("r");
+    git(
+        &r,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            lib.to_str().unwrap(),
+            "vendor/a",
+        ],
+    );
+    let ignore = || {
+        let s = status(
+            &r,
+            StatusOptions {
+                submodules: true,
+                submodule_content_from_own: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let shown: Vec<_> = s
+            .submodules_shown
+            .iter()
+            .map(|sm| (sm.path.clone(), sm.rela.clone(), sm.ignore))
+            .collect();
+        assert_eq!(shown.len(), 1, "{shown:?}");
+        assert_eq!(
+            (&shown[0].0, shown[0].1.as_str()),
+            (&r.join("vendor/a"), "vendor/a")
+        );
+        shown[0].2
+    };
+    assert_eq!(ignore(), Ignore::None);
+    git(
+        &r,
+        &[
+            "config",
+            "-f",
+            ".gitmodules",
+            "submodule.vendor/a.ignore",
+            "dirty",
+        ],
+    );
+    assert_eq!(ignore(), Ignore::Dirty);
+    git(&r, &["config", "submodule.vendor/a.ignore", "all"]);
+    assert_eq!(ignore(), Ignore::All);
+}
+
 /// Which submodules are checked out is the same however many threads
 /// look: one (read with others, `single`), a few (`adaptive`'s share), or
 /// as many as there are (read alone).

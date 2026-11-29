@@ -2391,23 +2391,22 @@ fn checked_out_submodules(
         return (vec![], vec![]);
     };
     // where each is, here (a submodule can't go to another thread), as
-    // `.gitmodules` says (read in this step: most of it, for thousands);
+    // `.gitmodules` says (read in this step);
     // then which are checked out, on the threads (paths can): each a
     // step, to tell reading from looking
     let read = std::time::Instant::now();
-    let sms: Vec<_> = match repo.submodules() {
-        Ok(Some(sms)) => sms.collect(),
-        _ => vec![],
-    };
-    if sms.is_empty() {
+    let listed = modules_bytes(repo)
+        .map(|bytes| listed_submodules(&bytes))
+        .unwrap_or_default();
+    if listed.is_empty() {
         return (vec![], vec![]);
     }
-    let relas: Vec<Option<PathBuf>> = sms.iter().map(relative_path).collect();
+    let relas: Vec<Option<PathBuf>> = listed.iter().map(Listed::relative_path).collect();
     // (timed by hand: said only for a repo that has submodules)
     let at = crate::paths::contract_tilde(work_dir);
     crate::trace::took(
         "submodules listed",
-        || format!("submodules listed in {at}: {}", sms.len()),
+        || format!("submodules listed in {at}: {}", listed.len()),
         read.elapsed(),
     );
     let checked = crate::trace::timed(
@@ -2422,23 +2421,174 @@ fn checked_out_submodules(
         },
         || checked_out_at(work_dir, &relas, threads),
     );
+    let config = repo.config_snapshot();
     let mut paths = vec![];
     let mut shown = vec![];
-    for (sm, _) in sms.iter().zip(checked).filter(|(_, c)| *c) {
-        let Some(path) = sm.work_dir().ok().flatten() else {
+    for ((sm, rela), _) in listed.iter().zip(&relas).zip(checked).filter(|(_, c)| *c) {
+        let Some(rela) = rela else {
             continue;
         };
-        if let Ok(rela) = sm.path() {
-            shown.push(SubmoduleShown {
-                path: path.clone(),
-                rela: rela.to_str_lossy().into_owned(),
-                ignore: sm.ignore().ok().flatten().unwrap_or_default(),
-            });
-        }
+        // the parent's config over `.gitmodules`, from trusted files only
+        // (as gix's overrides)
+        let ignore = config
+            .plumbing()
+            .string_filter_by(
+                "submodule",
+                Some(sm.name.as_bstr()),
+                "ignore",
+                gix::config::section::is_trusted,
+            )
+            .or_else(|| sm.ignore.clone());
+        let path = work_dir.join(rela);
+        shown.push(SubmoduleShown {
+            path: path.clone(),
+            rela: sm
+                .path
+                .as_ref()
+                .map(|p| p.to_str_lossy().into_owned())
+                .unwrap_or_default(),
+            ignore: ignore
+                .and_then(|i| gix::submodule::config::Ignore::try_from(i.as_bstr()).ok())
+                .unwrap_or_default(),
+        });
         paths.push(path);
     }
     paths.sort();
     (paths, shown)
+}
+
+/// A submodule as `.gitmodules` says.
+#[derive(Debug, Default, PartialEq)]
+struct Listed {
+    name: gix::bstr::BString,
+    /// Where it is in the parent's work tree: none if unset, empty or
+    /// without a value.
+    path: Option<gix::bstr::BString>,
+    /// What of its changes the parent's status leaves out, as written.
+    ignore: Option<gix::bstr::BString>,
+}
+
+impl Listed {
+    /// Where it is, as a path: none if it can't be said.
+    fn relative_path(&self) -> Option<PathBuf> {
+        let path = self.path.as_ref()?;
+        gix::path::from_bstr(path.as_bstr())
+            .ok()
+            .map(|p| p.into_owned())
+    }
+}
+
+/// The parent's `.gitmodules`, where git and gix read it: the work tree's
+/// (not a symbolic link), else the index's, else HEAD's.
+fn modules_bytes(repo: &gix::Repository) -> Option<Vec<u8>> {
+    let path = repo.modules_path()?;
+    match path.symlink_metadata() {
+        Ok(m) if m.file_type().is_symlink() => {}
+        Ok(_) => return std::fs::read(&path).ok(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return None,
+    }
+    let name = ".gitmodules";
+    let staged = repo
+        .try_index()
+        .ok()
+        .flatten()
+        .and_then(|index| index.entry_by_path(name.into()).map(|e| e.id));
+    let id = match staged {
+        Some(id) => id,
+        None => repo
+            .head_commit()
+            .ok()?
+            .tree()
+            .ok()?
+            .find_entry(name)?
+            .object_id(),
+    };
+    Some(repo.find_object(id).ok()?.detach().data)
+}
+
+/// The submodules `bytes` (a `.gitmodules`) lists, in order, each once,
+/// as gix's `submodules()` reads them: a section's name in any case, the
+/// last value of a key in any case, across the sections of one name.
+/// Read from the parsed events as they come: gix's `submodules()` builds
+/// a config file of them first, about ten times as long, for thousands.
+fn listed_submodules(bytes: &[u8]) -> Vec<Listed> {
+    use gix::config::parse::{EventRef, Events};
+    #[derive(Clone, Copy)]
+    enum Key {
+        Path,
+        Ignore,
+    }
+    let Ok(events) = Events::from_bytes(bytes, None) else {
+        return vec![];
+    };
+    let mut listed: Vec<Listed> = vec![];
+    let mut at: HashMap<gix::bstr::BString, usize> = HashMap::new();
+    // the submodule whose section this is, and the key being read
+    let mut current: Option<usize> = None;
+    let mut key: Option<Key> = None;
+    let mut continued = gix::bstr::BString::default();
+    // whether the key has its `=` (without: an empty value, but unset)
+    let mut separated = false;
+    let set = |listed: &mut Vec<Listed>, i: usize, key: Key, value: Option<&[u8]>| {
+        let value = value.map(|v| gix::config::value::normalize(v.as_bstr()).into_owned());
+        let sm = &mut listed[i];
+        match key {
+            Key::Path => sm.path = value.filter(|p| !p.is_empty()),
+            Key::Ignore => sm.ignore = value,
+        }
+    };
+    for event in events.iter() {
+        match event {
+            EventRef::SectionHeader {
+                name,
+                subsection_name,
+                ..
+            } => {
+                key = None;
+                current = match subsection_name {
+                    Some(sub) if name.eq_ignore_ascii_case(b"submodule") => {
+                        Some(*at.entry(sub.to_owned()).or_insert_with(|| {
+                            listed.push(Listed {
+                                name: sub.to_owned(),
+                                ..Listed::default()
+                            });
+                            listed.len() - 1
+                        }))
+                    }
+                    _ => None,
+                };
+            }
+            EventRef::SectionValueName(k) => {
+                key = match k {
+                    _ if k.eq_ignore_ascii_case(b"path") => Some(Key::Path),
+                    _ if k.eq_ignore_ascii_case(b"ignore") => Some(Key::Ignore),
+                    _ => None,
+                };
+                separated = false;
+                // (a key without a value: as unset, as gix reads it)
+                if let (Some(i), Some(k)) = (current, key) {
+                    set(&mut listed, i, k, None);
+                }
+            }
+            EventRef::KeyValueSeparator => separated = true,
+            EventRef::Value(v) => {
+                if let (Some(i), Some(k), true) = (current, key, separated) {
+                    set(&mut listed, i, k, Some(v));
+                }
+            }
+            EventRef::ValueNotDone(v) => continued.extend_from_slice(v),
+            EventRef::ValueDone(v) => {
+                continued.extend_from_slice(v);
+                if let (Some(i), Some(k)) = (current, key) {
+                    set(&mut listed, i, k, Some(&continued));
+                }
+                continued.clear();
+            }
+            _ => {}
+        }
+    }
+    listed
 }
 
 /// Whether each of `relas` (none: not checked out) is checked out below
@@ -2464,7 +2614,7 @@ fn runs_for(threads: Option<usize>) -> usize {
 }
 
 /// Where `sm` is in the parent's work tree, as a path: none if it can't
-/// be said.
+/// be said (as [`Listed::relative_path`]).
 fn relative_path(sm: &gix::Submodule<'_>) -> Option<PathBuf> {
     use gix::bstr::ByteSlice;
     let rela = sm.path().ok()?;
@@ -2519,6 +2669,83 @@ fn mtime(p: &Path) -> Option<Timestamp> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Submodules are listed from `.gitmodules` as gix lists them: names
+    /// in any case of `submodule`, each once, in order; a key's last
+    /// value in any case, quoted, continued or commented; none for an
+    /// empty path or a key without a value; other sections left alone.
+    #[test]
+    fn submodules_are_listed_as_gix_lists_them() {
+        let bytes = br#"# a comment
+[submodule "a"]
+	path = a
+	url = ../a
+[core]
+	path = not-a-submodule
+[submodule]
+	path = nameless
+[Submodule "b c"]
+	PATH = "dir/b c" ; said
+	Ignore = dirty
+[submodule "a"]
+	path = again/a
+	ignore = all
+[submodule "on two"]
+	path = one\
+two
+[submodule "q\"uote"]
+	path = q\"uote
+[submodule "empty"]
+	path =
+[submodule "valueless"]
+	path
+	ignore
+[submodule.legacy]
+	path = legacy
+"#;
+        let gix = gix::submodule::File::from_bytes(
+            bytes,
+            None,
+            &gix::config::File::new(gix::config::file::Metadata::api()),
+        )
+        .unwrap();
+        let want: Vec<Listed> = gix
+            .names()
+            .map(|name| Listed {
+                name: name.to_owned(),
+                path: gix.try_path(name).ok().flatten(),
+                ignore: gix.config().string_by("submodule", Some(name), "ignore"),
+            })
+            .collect();
+        assert_eq!(listed_submodules(bytes), want);
+        // (and they are what they look like)
+        let names: Vec<String> = want.iter().map(|sm| sm.name.to_string()).collect();
+        assert_eq!(
+            names,
+            [
+                "a",
+                "b c",
+                "on two",
+                "q\"uote",
+                "empty",
+                "valueless",
+                "legacy"
+            ]
+        );
+        assert_eq!(want[0].path.as_ref().unwrap(), "again/a");
+        assert_eq!(want[1].path.as_ref().unwrap(), "dir/b c");
+        assert_eq!(want[2].path.as_ref().unwrap(), "onetwo");
+        assert_eq!(want[1].ignore.as_ref().unwrap(), "dirty");
+        assert_eq!(want[0].ignore.as_ref().unwrap(), "all");
+        assert_eq!((&want[4].path, &want[5].path), (&None, &None));
+    }
+
+    /// Unreadable `.gitmodules` lists nothing, as gix's.
+    #[test]
+    fn unreadable_gitmodules_lists_no_submodules() {
+        assert_eq!(listed_submodules(b"[submodule \"a\"\n\tpath = a\n"), vec![]);
+        assert_eq!(listed_submodules(b""), vec![]);
+    }
 
     #[test]
     fn a_path_in_a_collapsed_directory_finds_the_directory() {

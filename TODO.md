@@ -131,6 +131,20 @@ deferred.
     submodule init`) took 2.6s at 4,000. argus checks for the checkout's
     `.git` itself meanwhile (`has_checkout` in `status.rs`, used by
     `ops.rs` too); once fixed, `sm.state()?.worktree_checkout` again.
+  - **Listing submodules builds a config file of `.gitmodules` first.**
+    `repo.submodules()` parses `.gitmodules` into a `gix_config::File`
+    (gix-submodule's `File::from_bytes`), then copies the parent's
+    overrides into it: for 25,000 submodules (100k lines) 43ms on macOS,
+    where gix's parse alone (`Events::from_bytes`) takes 4.5ms; on Linux,
+    in a scan, about 90% of feedstocks' 456ms `submodules` step. To
+    investigate where the time goes (building the sections and their
+    lookup tables? the override copy? the per-name lookups after?)
+    before proposing anything upstream. Meanwhile argus reads the parse
+    events itself for a status (`listed_submodules` and `modules_bytes`
+    in `status.rs`), compared with gix's reading in a test; moved
+    submodules (`moved_submodules`, `moved_submodules_of`) and `ops.rs`
+    still call `submodules()`, rarely. Once gix is quick, back to
+    `repo.submodules()`.
   - **Writing the index after a status** (`Outcome::write_changes()`):
     it locks the index only to write, from the copy read when the
     status began, so what's staged meanwhile is lost, and the caller

@@ -753,6 +753,16 @@ rendering is snapshot-tested via `TestBackend`.
   ` D` and is still a submodule (the index entry's mode says so), listed
   in `missing_submodules`: `submodule-update` puts it back, never blocked.
   An empty folder is one not checked out, which isn't missing.
+* **A status lists the submodules from `.gitmodules` itself.** Where git
+  and gix read it (the work tree's, not through a symbolic link, else the
+  index's, else HEAD's), argus reads gix's parse of it event by event
+  for each submodule's name, `path` and `ignore`, with the parent's
+  trusted config over `ignore`, rather than through gix's
+  `submodules()`, which builds a config file of it first: ten times as
+  long, most of a 25,000-submodule parent's `submodules` step (TODO.md).
+  A test compares the two on awkward input (quoting, continued lines,
+  any case, keys without values, repeated sections). Rarer paths
+  (moved submodules, operations) still use `submodules()`.
 * **Nested repos are entries only once unfolded.** A repo nested untracked
   in a work tree unfolds, under its line there, into its own details, whose
   actions run in it: it's a workspace entry marked `nested`, left out of
