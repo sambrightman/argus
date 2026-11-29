@@ -132,6 +132,18 @@ Two findings:
   gix's defaults change, or `adaptive` (threads by repo size) is built,
   measure `single` against `default` again on many repos and on one big
   one.
+- A scan's statuses name submodules and worktrees not listed (outside
+  the roots, or not walked into), whose statuses are read too. Each
+  one's is started as soon as its parent's is in, on the same pool,
+  rather than as a batch once every status is: then they waited for the
+  slowest repo and took their own time after it (on the 32-core box,
+  statuses 635ms, llvm-project's 628ms, then children 300ms with most
+  cores idle). Each child is read once, whichever status names it
+  first; which parent it's listed under is still worked out afterwards
+  in path order (`add_children`), so the result doesn't depend on which
+  status finished first. A nested repo's children aren't read, as
+  they're not listed. Read among others, a child's files take one
+  thread (gix's choice under `default`).
 - Opening a repo was 29% of CPU: mostly reading config files (each
   repo's own `.git/config`, plus the global ones again for every repo),
   then checking the path is a repo and looking up the current directory.

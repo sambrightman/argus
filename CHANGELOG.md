@@ -33,6 +33,7 @@ Releasing).
 - A repo with thousands of submodules looks for each one's checkout on its share of threads (see `threading_per_repo`): one each with `single`, more for a big repo with `adaptive`, every core read alone.
 - A repo with thousands of submodules few of which are checked out finds which are quicker: a look for each one's `.git` comes first, and only one that has it has the folders on its way checked for symbolic links (25,000, one checked out: 152ms to 88ms).
 - A repo with thousands of submodules set up with `git submodule init` (as a clone with `--recurse-submodules` has them) no longer spends seconds in its own status finding which are checked out (4,000: 2.6s, now 28ms), nor before a pull; with `-v` that's its `submodules` step.
+- A scan reads the statuses of the submodules and worktrees its repos name as soon as each parent's status is in, alongside the others, rather than after every status: they used to wait for the slowest repo and then take their own time (on a 32-core machine, about 300ms of a 970ms scan). With `-v`, they're in the `statuses` step (`statuses of 520 repos, and of 40 submodules and worktrees they name`).
 - With `-v`, a scan's time is all said: after the statuses, finding the submodules and worktrees they name (the submodules' own statuses in it), linking each to its parent, a parent's lines for what's inside its submodules, and the flags, each as `scan: …`. That work was in the scan's total but in none of its steps.
 
 **Full Changelog**: https://github.com/sambrightman/argus/compare/v0.5.1...HEAD

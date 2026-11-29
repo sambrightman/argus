@@ -211,17 +211,31 @@ fn a_scan_holds_what_follows_the_statuses_too() {
         ],
         "{scan:#?}"
     );
+    // mid, found from top, and leaf, found from mid, read among the
+    // statuses, each as soon as its parent's was in; listed after
+    let statuses = &scan.steps[1];
+    assert_eq!(
+        statuses.what, "statuses of 1 repo, and of 2 submodules and worktrees they name",
+        "{statuses:?}"
+    );
+    let mut read: Vec<&str> = statuses.steps.iter().map(|s| s.what.as_str()).collect();
+    read.sort();
+    let at = |p: &std::path::Path| argus_core::paths::contract_tilde(p);
+    let want = [
+        format!("status {}", at(&top)),
+        format!("status {}", at(&top.join("mid"))),
+        format!("status {}", at(&top.join("mid/leaf"))),
+    ];
+    assert_eq!(read.len(), 3, "{statuses:#?}");
+    for (got, want) in read.iter().zip(&want) {
+        assert!(got.starts_with(want.as_str()), "{got} for {want}");
+    }
     let children = &scan.steps[2];
     assert_eq!(children.what, "children: 2 found", "{children:?}");
-    // mid, found from top; then leaf, found from mid
-    let more: Vec<&str> = children.steps.iter().map(|s| s.what.as_str()).collect();
     assert_eq!(
-        more,
-        [
-            "statuses of 1 more (submodules and worktrees of those before)",
-            "statuses of 1 more (submodules and worktrees of those before)",
-        ],
-        "{children:#?}"
+        children.steps.len(),
+        0,
+        "nothing left to read: {children:#?}"
     );
 }
 

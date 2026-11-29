@@ -34,6 +34,17 @@ deferred.
   does on threads of its own). Would need gix's threads attributed to
   the step that started them.
 
+- **The TUI's rows as their statuses arrive,** rather than all at once
+  when the scan is done (today the first rows wait for every status,
+  the slowest repo's included: `startup`). The statuses come in one by
+  one already (each repo's children right after it); the list would
+  be drawn from those in so far, at most once a frame, the rest
+  waiting. To weigh: rebuilding the rows that often (`cargo bench -p
+  argus-git-tui --bench tui -- "rebuild rows"`), rows moving as
+  attention sorts them (the cursor kept on its repo), what a repo with
+  no status yet shows, and the flags and parents worked out once all
+  are in. Perhaps optional, if it costs more than it looks worth.
+
 - **Terminals drawing ambiguous-width symbols two cells wide** (CJK
   setting): detect it and swap those icons. Today `demo --glyphs` marks
   them with `*`.

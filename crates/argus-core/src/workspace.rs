@@ -214,6 +214,16 @@ impl StatusReader {
         plan(paths, self.together, jobs)
     }
 
+    /// The threads a status read with others takes for its files, where
+    /// it isn't planned by its size (a child found during a scan): one,
+    /// unless `threading_per_repo = "default"`.
+    pub fn together_threads(&self) -> Option<usize> {
+        match self.together {
+            crate::config::RepoThreads::Default => None,
+            _ => Some(1),
+        }
+    }
+
     /// Every branch of a repo, checked (see [`status::branches_of`]), for
     /// [`Workspace::update_branches`].
     pub fn branches(&self, path: &Path) -> Result<Vec<status::BranchInfo>, String> {
@@ -676,28 +686,44 @@ impl Workspace {
 
     pub fn refresh_all(&mut self) {
         let n = self.entries.len();
-        let results = crate::trace::timed(
+        // each one's children read as soon as it's read, on the same
+        // threads, rather than once every status is in: else they wait
+        // for the slowest repo, then take their own time after it
+        let (results, mut ahead) = crate::trace::timed(
             "statuses",
-            |_| format!("statuses of {n} {}", crate::plural(n, "repo", "repos")),
-            || self.statuses(self.entries.iter().map(|e| e.path.as_path())),
+            |(_, ahead): &(_, HashMap<PathBuf, _>)| {
+                let more = match ahead.len() {
+                    0 => String::new(),
+                    m => format!(", and of {m} submodules and worktrees they name"),
+                };
+                format!(
+                    "statuses of {n} {}{more}",
+                    crate::plural(n, "repo", "repos")
+                )
+            },
+            || self.statuses_and_children(),
         );
         let ids = self.config.local_forges();
         for (e, r) in self.entries.iter_mut().zip(results) {
             e.set_status(r, &ids);
         }
         let all = self.entries.iter().map(|e| e.path.clone()).collect();
-        self.follow_statuses(all);
+        self.follow_statuses(all, &mut ahead);
     }
 
     /// What follows from the statuses of `read`: the submodules and
-    /// worktrees they name, listed with statuses of their own; each one's
-    /// parent; a parent's lines for what's changed inside its submodules;
-    /// flags.
-    fn follow_statuses(&mut self, read: Vec<PathBuf>) {
+    /// worktrees they name, listed with statuses of their own (those in
+    /// `ahead` as read there); each one's parent; a parent's lines for
+    /// what's changed inside its submodules; flags.
+    fn follow_statuses(
+        &mut self,
+        read: Vec<PathBuf>,
+        ahead: &mut HashMap<PathBuf, Result<RepoStatus, String>>,
+    ) {
         crate::trace::timed(
             "children",
             |n: &usize| format!("children: {n} found"),
-            || self.add_children(read),
+            || self.add_children(read, ahead),
         );
         crate::trace::part("parents", || self.link_parents());
         crate::trace::part("submodule content", || self.show_submodule_content());
@@ -761,7 +787,7 @@ impl Workspace {
         for i in gone.into_iter().rev() {
             self.entries.remove(i);
         }
-        self.follow_statuses(read);
+        self.follow_statuses(read, &mut HashMap::new());
     }
 
     /// Add an entry (e.g. a fresh clone) and compute its status.
@@ -831,9 +857,14 @@ impl Workspace {
 
     /// Worktrees and submodules living outside the roots (or not walked into)
     /// are learnt from their main repo's status, of those `read`; then
-    /// theirs from theirs (submodules may have submodules). How many were
-    /// added.
-    fn add_children(&mut self, read: Vec<PathBuf>) -> usize {
+    /// theirs from theirs (submodules may have submodules). Each one's
+    /// status is taken from `ahead` (read there with its parent's), else
+    /// read. How many were added.
+    fn add_children(
+        &mut self,
+        read: Vec<PathBuf>,
+        ahead: &mut HashMap<PathBuf, Result<RepoStatus, String>>,
+    ) -> usize {
         let mut known: std::collections::HashSet<PathBuf> =
             self.entries.iter().map(|e| e.path.clone()).collect();
         // whose children to look for: those read, then those just added
@@ -859,21 +890,14 @@ impl Workspace {
                         .map(|p| (p, RepoKind::Worktree, true)),
                 );
                 for (p, kind, stale) in kids {
-                    // (listed already as it's named: no need to canonicalize)
-                    if known.contains(p) {
+                    let Some(p) = new_child(&known, p, stale) else {
                         continue;
-                    }
-                    let p = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
-                    // listed as there, gone since the parent's status was read
-                    // (a worktree just removed): not brought back
-                    let removed = !stale && p.symlink_metadata().is_err();
-                    if !known.contains(&p) && !removed {
-                        extra.entry(p.clone()).or_insert_with(|| {
-                            let mut child = Entry::new(p, kind);
-                            child.parent = Some(e.path.clone());
-                            child
-                        });
-                    }
+                    };
+                    extra.entry(p.clone()).or_insert_with(|| {
+                        let mut child = Entry::new(p, kind);
+                        child.parent = Some(e.path.clone());
+                        child
+                    });
                 }
             }
             if extra.is_empty() {
@@ -881,11 +905,24 @@ impl Workspace {
             }
             let extra: Vec<Entry> = extra.into_values().collect();
             let n = extra.len();
-            let results = crate::trace::timed(
-                "statuses",
-                |_| format!("statuses of {n} more (submodules and worktrees of those before)"),
-                || self.statuses(extra.iter().map(|e| e.path.as_path())),
-            );
+            let unread: Vec<&Path> = extra
+                .iter()
+                .map(|e| e.path.as_path())
+                .filter(|p| !ahead.contains_key(*p))
+                .collect();
+            if !unread.is_empty() {
+                let m = unread.len();
+                let results = crate::trace::timed(
+                    "statuses",
+                    |_| format!("statuses of {m} more (submodules and worktrees of those before)"),
+                    || self.statuses(unread.iter().copied()),
+                );
+                ahead.extend(unread.iter().map(|p| p.to_path_buf()).zip(results));
+            }
+            let results: Vec<_> = extra
+                .iter()
+                .map(|e| ahead.remove(&e.path).expect("read just above"))
+                .collect();
             let ids = self.config.local_forges();
             parents = extra.iter().map(|e| e.path.clone()).collect();
             for (mut e, r) in extra.into_iter().zip(results) {
@@ -1285,7 +1322,123 @@ pub fn in_pool<R: Send>(n: usize, f: impl FnOnce() -> R + Send) -> R {
     }
 }
 
+/// Where `p`, named by a parent's status (a stale worktree record if
+/// `stale`), is, if it's to be listed: none if listed already (as named,
+/// or canonical), or gone since the parent's status was read (a worktree
+/// just removed: not brought back).
+fn new_child(known: &HashSet<PathBuf>, p: &Path, stale: bool) -> Option<PathBuf> {
+    // (listed already as it's named: no need to canonicalize)
+    if known.contains(p) {
+        return None;
+    }
+    let p = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let removed = !stale && p.symlink_metadata().is_err();
+    (!known.contains(&p) && !removed).then_some(p)
+}
+
+/// What a status names that may need listing: its worktrees, submodules
+/// and stale worktree records (whether stale).
+fn children_named(s: &RepoStatus) -> impl Iterator<Item = (&Path, bool)> {
+    let live = s
+        .worktrees
+        .iter()
+        .chain(&s.submodules)
+        .map(|p| (p.as_path(), false));
+    live.chain(s.stale_worktrees.iter().map(|p| (p.as_path(), true)))
+}
+
+/// Children's statuses read as their parents' come in (see
+/// [`Workspace::statuses_and_children`]).
+struct Ahead<'a> {
+    reader: &'a StatusReader,
+    here: &'a crate::trace::Within,
+    /// Those listed already, not children to read.
+    known: &'a HashSet<PathBuf>,
+    /// Threads each takes for its files, as read with others.
+    threads: Option<usize>,
+    /// Those whose reading has started, each once, whoever names it.
+    claimed: std::sync::Mutex<HashSet<PathBuf>>,
+    read: std::sync::Mutex<HashMap<PathBuf, Result<RepoStatus, String>>>,
+}
+
+impl<'a> Ahead<'a> {
+    /// Read, on `scope`, each child `status` names not read or being read,
+    /// then theirs.
+    fn follow<'s>(&'s self, scope: &rayon::Scope<'s>, status: &Result<RepoStatus, String>)
+    where
+        'a: 's,
+    {
+        let Ok(status) = status else {
+            return;
+        };
+        for (p, stale) in children_named(status) {
+            let Some(p) = new_child(self.known, p, stale) else {
+                continue;
+            };
+            if !self.claimed.lock().expect("not poisoned").insert(p.clone()) {
+                continue;
+            }
+            scope.spawn(move |scope| {
+                let r = self.here.run(|| self.reader.read_on(&p, self.threads));
+                self.follow(scope, &r);
+                self.read.lock().expect("not poisoned").insert(p, r);
+            });
+        }
+    }
+}
+
 impl Workspace {
+    /// The status of each entry, in order, [`Config::disk_jobs`] at a time;
+    /// and of the submodules and worktrees they name, not listed (then
+    /// theirs), by path, each read as soon as the status naming it is
+    /// in, as [`Self::add_children`] would read them after. (A nested
+    /// entry's aren't: they're listed only for repos listed for
+    /// themselves.)
+    #[allow(clippy::type_complexity)]
+    fn statuses_and_children(
+        &self,
+    ) -> (
+        Vec<Result<RepoStatus, String>>,
+        HashMap<PathBuf, Result<RepoStatus, String>>,
+    ) {
+        let paths: Vec<&Path> = self.entries.iter().map(|e| e.path.as_path()).collect();
+        let known: HashSet<PathBuf> = self.entries.iter().map(|e| e.path.clone()).collect();
+        let reader = self.status_reader();
+        let jobs = self.config.disk_jobs();
+        let plan = reader.plan(&paths, jobs);
+        let top = std::sync::Mutex::new(Vec::with_capacity(paths.len()));
+        let here = crate::trace::within();
+        let ahead = Ahead {
+            reader: &reader,
+            here: &here,
+            known: &known,
+            threads: reader.together_threads(),
+            claimed: Default::default(),
+            read: Default::default(),
+        };
+        in_pool(jobs, || {
+            // (handed out in the plan's order, as threads come free; a
+            // child, spawned from its parent's thread, comes next there)
+            rayon::scope(|scope| {
+                for (i, threads) in plan {
+                    let (ahead, top, paths) = (&ahead, &top, &paths);
+                    let nested = self.entries[i].nested;
+                    scope.spawn(move |scope| {
+                        let r = ahead.here.run(|| ahead.reader.read_on(paths[i], threads));
+                        if !nested {
+                            ahead.follow(scope, &r);
+                        }
+                        top.lock().expect("not poisoned").push((i, r));
+                    });
+                }
+            });
+        });
+        let mut top = top.into_inner().expect("not poisoned");
+        top.sort_by_key(|(i, _)| *i);
+        let top = top.into_iter().map(|(_, r)| r).collect();
+        (top, ahead.read.into_inner().expect("not poisoned"))
+    }
+
     /// The status of each of `paths`, in order, [`Config::disk_jobs`] at a time.
     fn statuses<'a>(
         &self,
@@ -1313,17 +1466,24 @@ mod tests {
     use super::*;
 
     /// Statuses read side by side take a thread each for their files; one
-    /// read alone takes what gix likes (every core, for a big repo). Set
-    /// to gix's default, all take what gix likes.
+    /// read alone takes what gix likes (every core, for a big repo), and
+    /// so does a child read among them. Set to gix's default, all take
+    /// what gix likes.
     #[test]
     fn statuses_read_together_take_a_thread_each() {
         let p = [Path::new("/a"), Path::new("/b")];
         let ws = Workspace::new(Config::default(), State::default()).unwrap();
         assert_eq!(ws.status_reader().plan(&p, 4), [(0, Some(1)), (1, Some(1))]);
         assert_eq!(ws.status_reader().plan(&p[..1], 4), [(0, None)]);
+        // a child found during a scan, read among the others: one too
+        assert_eq!(ws.status_reader().together_threads(), Some(1));
+        let config = Config::parse("[concurrency]\nthreading_per_repo = 'adaptive'").unwrap();
+        let ws = Workspace::new(config, State::default()).unwrap();
+        assert_eq!(ws.status_reader().together_threads(), Some(1));
         let config = Config::parse("[concurrency]\nthreading_per_repo = 'default'").unwrap();
         let ws = Workspace::new(config, State::default()).unwrap();
         assert_eq!(ws.status_reader().plan(&p, 4), [(0, None), (1, None)]);
+        assert_eq!(ws.status_reader().together_threads(), None);
     }
 
     /// Adaptive: the biggest first (by index), each with threads in
@@ -1369,5 +1529,90 @@ mod tests {
             plan(&[big.as_path(), none.as_path()], Adaptive, 4)[0],
             (0, Some(4))
         );
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let ok = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c"])
+            .arg("protocol.file.allow=always")
+            .args(args)
+            .current_dir(dir)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "git {args:?}");
+    }
+
+    /// A scan reads each child's status with its parent's: a nested
+    /// repo's children aren't, as they aren't listed.
+    #[test]
+    fn a_nested_repos_children_are_not_read_ahead() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = std::fs::canonicalize(dir.path()).unwrap();
+        let (lib, top) = (dir.join("lib"), dir.join("top"));
+        for r in [&lib, &top] {
+            std::fs::create_dir_all(r).unwrap();
+            git(r, &["init", "-q"]);
+            git(r, &["commit", "-q", "--allow-empty", "-m", "a"]);
+        }
+        git(
+            &top,
+            &["submodule", "add", "-q", lib.to_str().unwrap(), "s"],
+        );
+        let ahead = |nested| {
+            let mut ws = Workspace::new(Config::default(), State::default()).unwrap();
+            let mut e = Entry::new(top.clone(), RepoKind::Main);
+            e.nested = nested;
+            ws.entries = vec![e];
+            let (top, ahead) = ws.statuses_and_children();
+            assert!(top[0].is_ok(), "{top:?}");
+            ahead.into_keys().collect::<Vec<_>>()
+        };
+        assert_eq!(ahead(false), [top.join("s")]);
+        assert_eq!(ahead(true), Vec::<PathBuf>::new());
+    }
+
+    /// A child named twice, or by two parents, is read once.
+    #[test]
+    fn a_child_named_twice_is_read_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let child = std::fs::canonicalize(dir.path()).unwrap().join("child");
+        std::fs::create_dir_all(&child).unwrap();
+        git(&child, &["init", "-q"]);
+        let ws = Workspace::new(Config::default(), State::default()).unwrap();
+        let reader = ws.status_reader();
+        let mut named = reader.read(&child).unwrap();
+        named.submodules = vec![child.clone(), child.clone()];
+        named.worktrees = vec![child.clone()];
+        let reads = Arc::new(AtomicUsize::new(0));
+        let count = reads.clone();
+        crate::trace::set_sink(Some((
+            crate::trace::Form::Whole,
+            Arc::new(move |s: crate::trace::Step| {
+                if s.kind == "status" {
+                    count.fetch_add(1, Ordering::SeqCst);
+                }
+            }),
+        )));
+        let (known, here) = (HashSet::new(), crate::trace::within());
+        let ahead = Ahead {
+            reader: &reader,
+            here: &here,
+            known: &known,
+            threads: Some(1),
+            claimed: Default::default(),
+            read: Default::default(),
+        };
+        in_pool(2, || {
+            rayon::scope(|scope| {
+                ahead.follow(scope, &Ok(named.clone()));
+                ahead.follow(scope, &Ok(named));
+            })
+        });
+        crate::trace::set_sink(None);
+        let read = ahead.read.into_inner().unwrap();
+        assert_eq!(read.keys().collect::<Vec<_>>(), [&child]);
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
     }
 }
