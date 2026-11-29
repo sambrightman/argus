@@ -841,9 +841,14 @@ pub struct App {
     /// cursor on the repo holding it.
     pub start_in: Option<PathBuf>,
     pub quit: bool,
-    /// Pending "g" for vi-style `gg`.
-    pending_g: bool,
+    /// When `g` was pressed last, for vi-style `gg`: a second within
+    /// [`GG_WITHIN`] goes to the top, a later one refreshes again.
+    pending_g: Option<std::time::Instant>,
 }
+
+/// How soon a second `g` must follow the first to be `gg` (vi's key
+/// timeout is a second; a refresh pressed again is rarely this quick).
+const GG_WITHIN: std::time::Duration = std::time::Duration::from_millis(500);
 
 impl App {
     pub fn new(ws: Workspace) -> Self {
@@ -894,7 +899,7 @@ impl App {
             notices: vec![],
             start_in: None,
             quit: false,
-            pending_g: false,
+            pending_g: None,
         };
         a.rebuild();
         a
@@ -1532,7 +1537,7 @@ impl App {
     fn normal_key(&mut self, k: KeyEvent) -> Option<Action> {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         let alt = k.modifiers.contains(KeyModifiers::ALT);
-        let g = std::mem::take(&mut self.pending_g);
+        let g = std::mem::take(&mut self.pending_g).is_some_and(|at| at.elapsed() < GG_WITHIN);
         use Action::*;
         Some(match k.code {
             KeyCode::Up => Up,
@@ -1581,8 +1586,8 @@ impl App {
                 'g' => {
                     // `g` alone refreshes (magit); `gg` goes to top (vi). The
                     // refresh is cheap, so do it immediately and let a second
-                    // `g` also jump.
-                    self.pending_g = true;
+                    // `g` soon after also jump; one later refreshes again
+                    self.pending_g = Some(std::time::Instant::now());
                     Refresh
                 }
                 'G' => Bottom,

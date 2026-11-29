@@ -151,6 +151,14 @@ fn single_g_refreshes_without_moving() {
     app.on_key(key('j'));
     app.on_key(key('g'));
     assert_eq!(app.cursor, 2, "pending g is cleared by other keys");
+    // a second g, not soon after: another refresh, not gg
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    let fx = app.on_key(key('g'));
+    assert!(
+        matches!(fx.as_slice(), [Effect::Refresh(p)] if p.len() == 3),
+        "{fx:?}"
+    );
+    assert_eq!(app.cursor, 2, "not to the top");
 }
 
 #[test]
