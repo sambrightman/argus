@@ -1,7 +1,7 @@
 //! TUI application state machine. Pure: keys and worker messages go in,
 //! [`Effect`]s come out. No terminal or threads here, so it's unit-testable.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use argus_core::attention::Issue;
@@ -98,6 +98,11 @@ pub enum Action {
     StageFiles,
     UnstageFiles,
     DiscardFiles,
+    /// More or fewer lines of context in the diffs shown (`+`, `-`), or
+    /// git's 3 again (`0`).
+    MoreContext,
+    LessContext,
+    DefaultContext,
     /// In a diff, open the marked lines (else the hunk or line under the
     /// cursor) as a patch in git's editor; what's saved is staged, or
     /// unstaged on the staged side.
@@ -232,7 +237,13 @@ fn unfold_indent(line: &DetailLine) -> usize {
 }
 
 /// What `x` unfolds into, read now, indented `indent` spaces.
-fn unfold(repo: &std::path::Path, s: &RepoStatus, x: &Expand, indent: usize) -> Vec<DetailLine> {
+fn unfold(
+    repo: &std::path::Path,
+    s: &RepoStatus,
+    x: &Expand,
+    indent: usize,
+    context: u32,
+) -> Vec<DetailLine> {
     use argus_core::history;
     let pad = " ".repeat(indent);
     let line = |parts: Vec<(Option<Role>, String)>| {
@@ -336,7 +347,7 @@ fn unfold(repo: &std::path::Path, s: &RepoStatus, x: &Expand, indent: usize) -> 
             }
         },
         Expand::CommitFile(id, path) => {
-            let d = diff::commit_file_diff(repo, id, path).map_err(|e| e.to_string());
+            let d = diff::commit_file_diff_with(repo, id, path, context).map_err(|e| e.to_string());
             let row = |parts, part: DiffPart, _| DetailLine {
                 body: matches!(part, DiffPart::Line(..)),
                 ..line(parts)
@@ -459,11 +470,14 @@ fn diff_rows(
     repo: &std::path::Path,
     file: &str,
     section: Section,
+    context: u32,
 ) -> Vec<DetailLine> {
     let side = section.side();
     let d = cache
         .entry((repo.to_path_buf(), file.to_string(), side))
-        .or_insert_with(|| diff::file_diff(repo, file, side).map_err(|e| e.to_string()));
+        .or_insert_with(|| {
+            diff::file_diff_with(repo, file, side, context).map_err(|e| e.to_string())
+        });
     let row = |mut parts: Parts, part: DiffPart, whole: bool| {
         parts.insert(0, (None, "      ".to_string()));
         // no patch of converted content to apply: every row stands for
@@ -497,6 +511,14 @@ fn diff_rows(
 
 /// Where file operations apply, for when there's no file to act on.
 const FILE_HINT: &str = "move to a file in the details (Tab), or mark files with space";
+
+/// Diffs shown with no context (`-` down to 0) have none for a patch of
+/// some of a file's changes: git would take a hunk with none before it to
+/// be at the file's start, unless told `--unidiff-zero`, which checks
+/// nothing around a change. Viewing is fine; taking hunks or lines is
+/// refused, as magit does.
+const NO_CONTEXT: &str = "the diffs have no context, which a patch of hunks or lines needs: \
+                          + for more (whole files still go)";
 
 /// What a stash action takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -791,11 +813,17 @@ pub struct App {
     unfold_cache: HashMap<(PathBuf, Expand, usize), Vec<DetailLine>>,
     /// The stash switches for this session.
     pub stash: StashConfig,
+    /// Lines of context around each change in the diffs shown, for this
+    /// session (`+`, `-`, `0` back to git's 3).
+    pub diff_context: u32,
     pub running: HashMap<PathBuf, String>,
     /// For each repo, its statuses and branch checks asked for and not in
     /// yet: while any are, it shows as being refreshed (what it showed
     /// stays until they're in). See [`Self::awaiting`].
-    refreshing: HashMap<PathBuf, usize>,
+    refreshing: HashMap<PathBuf, Awaited>,
+    /// Repos whose status, asked of them alone, just came in: the branch
+    /// check that may follow is theirs alone too.
+    alone_then: HashSet<PathBuf>,
     /// Auto-fixes still running from the last auto-fix action, and what
     /// the first did, to say what's done.
     auto_fixes: (usize, String),
@@ -841,14 +869,25 @@ pub struct App {
     /// cursor on the repo holding it.
     pub start_in: Option<PathBuf>,
     pub quit: bool,
-    /// When `g` was pressed last, for vi-style `gg`: a second within
-    /// [`GG_WITHIN`] goes to the top, a later one refreshes again.
+    /// When a `g` was pressed that may yet be vi's `gg`: a second within
+    /// [`GG_WITHIN`] goes to the top; none, and it refreshes (magit's `g`)
+    /// once that's passed ([`Self::tick`]) or another key comes.
     pending_g: Option<std::time::Instant>,
 }
 
-/// How soon a second `g` must follow the first to be `gg` (vi's key
-/// timeout is a second; a refresh pressed again is rarely this quick).
-const GG_WITHIN: std::time::Duration = std::time::Duration::from_millis(500);
+/// A repo's statuses and branch checks asked for and not in yet: `all`
+/// of them, `alone` of which asked of it alone or with a few others.
+#[derive(Debug, Default)]
+struct Awaited {
+    all: usize,
+    alone: usize,
+}
+
+/// How long a `g` waits for a second to make it `gg` before refreshing:
+/// vi's key timeout (`timeoutlen`) as commonly set, as LazyVim and
+/// which-key's suggested setup have it (vim's own default is a second).
+/// `C-l` refreshes without waiting.
+pub const GG_WITHIN: std::time::Duration = std::time::Duration::from_millis(300);
 
 impl App {
     pub fn new(ws: Workspace) -> Self {
@@ -878,8 +917,10 @@ impl App {
             diffs: HashMap::new(),
             unfold_cache: HashMap::new(),
             stash,
+            diff_context: diff::CONTEXT,
             running: HashMap::new(),
             refreshing: HashMap::new(),
+            alone_then: HashSet::new(),
             auto_fixes: (0, String::new()),
             chains: HashMap::new(),
             forge: HashMap::new(),
@@ -1149,7 +1190,9 @@ impl App {
                             let rows = self
                                 .unfold_cache
                                 .entry((e.path.clone(), x.clone(), indent))
-                                .or_insert_with(|| unfold(&e.path, s, x, indent));
+                                .or_insert_with(|| {
+                                    unfold(&e.path, s, x, indent, self.diff_context)
+                                });
                             // (the sections' files have diffs of their
                             // own to unfold, as far in as they are)
                             // (a diff is two in from its file, as under
@@ -1163,7 +1206,8 @@ impl App {
                             diff = matches!(x, Expand::CommitFile(..));
                         }
                         (None, Some((f, section))) if line.diff.is_none() => {
-                            let rows = diff_rows(&mut self.diffs, &e.path, f, section);
+                            let rows =
+                                diff_rows(&mut self.diffs, &e.path, f, section, self.diff_context);
                             below.extend(rows.into_iter().map(|l| (r, pad, padded(l, pad))));
                             diff = true;
                         }
@@ -1320,9 +1364,33 @@ impl App {
     // ---------- keys ----------
 
     pub fn on_key(&mut self, k: KeyEvent) -> Vec<Effect> {
-        let fx = self.key(k);
+        let now = std::time::Instant::now();
+        let mut fx = self.tick(now);
+        // a `g` waiting for another, and some other key: it was `g` alone
+        let plain_g =
+            k.code == KeyCode::Char('g') && k.modifiers.difference(KeyModifiers::SHIFT).is_empty();
+        if !plain_g && self.pending_g.take().is_some() {
+            fx.extend(self.act(Action::Refresh));
+        }
+        fx.extend(self.key(k));
         self.show_waiting();
         fx
+    }
+
+    /// Time passing with no key: a `g` that waited [`GG_WITHIN`] for
+    /// another without one refreshes.
+    pub fn tick(&mut self, now: std::time::Instant) -> Vec<Effect> {
+        let waited = |at: &std::time::Instant| now.saturating_duration_since(*at) >= GG_WITHIN;
+        if self.pending_g.take_if(|at| waited(at)).is_some() {
+            return self.act(Action::Refresh);
+        }
+        vec![]
+    }
+
+    /// How long until [`Self::tick`] has something to do, if it will.
+    pub fn next_tick(&self, now: std::time::Instant) -> Option<std::time::Duration> {
+        self.pending_g
+            .map(|at| (at + GG_WITHIN).saturating_duration_since(now))
     }
 
     /// Ask `question` once nothing else is being asked, typed or chosen:
@@ -1537,7 +1605,8 @@ impl App {
     fn normal_key(&mut self, k: KeyEvent) -> Option<Action> {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         let alt = k.modifiers.contains(KeyModifiers::ALT);
-        let g = std::mem::take(&mut self.pending_g).is_some_and(|at| at.elapsed() < GG_WITHIN);
+        // (a `g` still waiting: one within the time, see on_key)
+        let g = self.pending_g.take().is_some();
         use Action::*;
         Some(match k.code {
             KeyCode::Up => Up,
@@ -1584,11 +1653,10 @@ impl App {
                 'p' => PrevSection,
                 'g' if g => Top,
                 'g' => {
-                    // `g` alone refreshes (magit); `gg` goes to top (vi). The
-                    // refresh is cheap, so do it immediately and let a second
-                    // `g` soon after also jump; one later refreshes again
+                    // `g` alone refreshes (magit), `gg` goes to the top
+                    // (vi): which it is, the next key or the time says
                     self.pending_g = Some(std::time::Instant::now());
-                    Refresh
+                    return None;
                 }
                 'G' => Bottom,
                 '<' => Top,
@@ -1597,6 +1665,9 @@ impl App {
                 's' => StageFiles,
                 'u' => UnstageFiles,
                 'K' => DiscardFiles,
+                '+' => MoreContext,
+                '-' => LessContext,
+                '0' => DefaultContext,
                 'e' => EditPatch,
                 'M' => MarkAll,
                 'U' => UnmarkAll,
@@ -1894,6 +1965,30 @@ impl App {
                     key: "theme",
                     value,
                 }];
+            }
+            MoreContext | LessContext | DefaultContext => {
+                let n = match a {
+                    MoreContext => self.diff_context.saturating_add(1),
+                    LessContext => self.diff_context.saturating_sub(1),
+                    _ => diff::CONTEXT,
+                };
+                let said = format!(
+                    "diff context: {n} {}",
+                    if n == 1 { "line" } else { "lines" }
+                );
+                if n == self.diff_context {
+                    self.info(format!("{said} already"));
+                } else {
+                    self.diff_context = n;
+                    let went = self.recontext();
+                    self.unfold_cache
+                        .retain(|k, _| !matches!(k.1, Expand::CommitFile(..)));
+                    self.rebuild();
+                    self.info(match went {
+                        Some(went) => format!("{said} · {went}"),
+                        None => said,
+                    });
+                }
             }
             NextOrder => {
                 let ui = &mut self.ws.config.ui;
@@ -3732,7 +3827,8 @@ impl App {
     /// `file`'s diff on `side` when it's text, read if it hasn't been.
     fn text_diff(&mut self, repo: &Path, file: &str, side: Side) -> Option<&Vec<diff::Hunk>> {
         let key = (repo.to_path_buf(), file.to_string(), side);
-        let read = || diff::file_diff(repo, file, side).map_err(|e| e.to_string());
+        let context = self.diff_context;
+        let read = || diff::file_diff_with(repo, file, side, context).map_err(|e| e.to_string());
         match self.diffs.entry(key).or_insert_with(read) {
             Ok(FileDiff::Text(hunks)) => Some(hunks),
             _ => None,
@@ -3772,6 +3868,59 @@ impl App {
         files.is_some_and(|m| m.iter().any(|(s, f)| *s == section && within(f, file)))
     }
 
+    /// The diffs read again with the context now chosen. Marked lines and
+    /// a region point into a diff by hunk and line, which other context
+    /// changes: they're found again by where they are in the file, and
+    /// kept. A file whose diff changed otherwise meanwhile (a line marked
+    /// no longer there) is left to [`Self::reread_diffs`], which drops
+    /// them and says so.
+    fn recontext(&mut self) -> Option<String> {
+        type Key = (PathBuf, String, Side);
+        let mut pointed: BTreeSet<Key> = BTreeSet::new();
+        pointed.extend(
+            self.marked_lines
+                .iter()
+                .map(|k| (k.0.clone(), k.1.clone(), k.2)),
+        );
+        let region = self.region.as_ref().filter(|r| r.unit != Unit::Files);
+        pointed.extend(region.map(|r| (r.repo.clone(), r.file.clone(), r.side)));
+        for key in pointed {
+            let Some(Ok(FileDiff::Text(old))) = self.diffs.get(&key) else {
+                continue;
+            };
+            let old = old.clone();
+            let Ok(FileDiff::Text(new)) =
+                diff::file_diff_with(&key.0, &key.1, key.2, self.diff_context)
+            else {
+                continue;
+            };
+            let of_key = |m: &&MarkedLine| m.0 == key.0 && m.1 == key.1 && m.2 == key.2;
+            let marks: Vec<MarkedLine> = self.marked_lines.iter().filter(of_key).cloned().collect();
+            let moved: Option<Vec<MarkedLine>> = marks
+                .iter()
+                .map(|m| {
+                    let (h, i) = same_line(&old, &new, (m.3, m.4))?;
+                    Some((m.0.clone(), m.1.clone(), m.2, h, i))
+                })
+                .collect();
+            let Some(moved) = moved else {
+                continue;
+            };
+            for m in &marks {
+                self.marked_lines.remove(m);
+            }
+            self.marked_lines.extend(moved);
+            let region = self.region.as_mut().filter(|r| r.unit != Unit::Files);
+            if let Some(r) =
+                region.filter(|r| r.repo == key.0 && r.file == key.1 && r.side == key.2)
+            {
+                r.at = same_place(&old, &new, r.at);
+            }
+            self.diffs.insert(key, Ok(FileDiff::Text(new)));
+        }
+        self.reread_diffs(|_| true)
+    }
+
     /// The diffs read for the repos `of` are forgotten, to be read again
     /// as they're shown. Marked lines and a region point into a diff as it
     /// was read, by hunk and line: those of a file whose diff reads the
@@ -3785,7 +3934,8 @@ impl App {
         let region = self.region.as_ref().filter(|r| of(&r.repo));
         pointed.extend(region.map(|r| (r.repo.clone(), r.file.clone(), r.side)));
         let same = |key: &Key| {
-            let now = diff::file_diff(&key.0, &key.1, key.2).map_err(|e| e.to_string());
+            let now = diff::file_diff_with(&key.0, &key.1, key.2, self.diff_context)
+                .map_err(|e| e.to_string());
             self.diffs.get(key) == Some(&now)
         };
         let kept: BTreeSet<Key> = pointed.into_iter().filter(same).collect();
@@ -4431,6 +4581,10 @@ impl App {
             self.info(why);
             return vec![];
         }
+        if self.diff_context == 0 && targets.iter().any(|t| matches!(t, Target::Hunk { .. })) {
+            self.info(NO_CONTEXT);
+            return vec![];
+        }
         // (taken: a region is over, its lines marks to unmark when done)
         self.keep_region();
         let (index, reverse, word) = match verb {
@@ -4988,6 +5142,10 @@ impl App {
             self.info("e edits a hunk or lines of a file's diff (Tab on a file shows it)");
             return vec![];
         };
+        if self.diff_context == 0 {
+            self.info(NO_CONTEXT);
+            return vec![];
+        }
         if chosen.keys().any(|k| k.2 != side) {
             self.info("the marked lines are staged and unstaged: unmark one side's (space) first");
             return vec![];
@@ -5412,6 +5570,9 @@ impl App {
                     hunks.entry(h).or_default().push(at);
                 }
             }
+            if self.diff_context == 0 && !chosen.is_empty() {
+                return Err(NO_CONTEXT.into());
+            }
             let (mut stage, mut discard, mut n) = (String::new(), String::new(), 0);
             for (file, hunks) in &chosen {
                 let key = (repo.clone(), file.clone(), Side::Unstaged);
@@ -5751,17 +5912,32 @@ impl App {
     /// `e` about to be carried out: a status or a branch check asked for
     /// a repo is awaited, its row showing it's being refreshed until it's
     /// in ([`Self::on_statuses`], [`Self::on_branches`]).
+    ///
+    /// A refresh of every repo is shown once, in the header; one of some
+    /// repos (after a job in one, say) on their rows too.
     pub fn awaiting(&mut self, e: &Effect) {
+        let alone = |p: &PathBuf, me: &mut Self| match e {
+            Effect::Refresh(paths) => {
+                me.alone_then.remove(p);
+                paths.len() < me.ws.entries.len()
+            }
+            _ => me.alone_then.remove(p),
+        };
         if let Effect::Refresh(paths) | Effect::CheckBranches(paths) = e {
             for p in paths {
-                *self.refreshing.entry(p.clone()).or_default() += 1;
+                let alone = alone(p, self);
+                let a = self.refreshing.entry(p.clone()).or_default();
+                a.all += 1;
+                a.alone += usize::from(alone);
             }
         }
     }
 
-    /// Whether `path`'s status or branch check is awaited.
+    /// Whether `path`'s status or branch check is awaited, asked of it
+    /// alone or with a few others (not as part of refreshing every repo,
+    /// which the header shows instead).
     pub fn is_refreshing(&self, path: &Path) -> bool {
-        self.refreshing.contains_key(path)
+        self.refreshing.get(path).is_some_and(|a| a.alone > 0)
     }
 
     /// Whether any repo's status or branch check is awaited.
@@ -5777,10 +5953,17 @@ impl App {
     /// One awaited for each of `paths` is in.
     fn arrived<'a>(&mut self, paths: impl IntoIterator<Item = &'a PathBuf>) {
         for p in paths {
-            if let Some(n) = self.refreshing.get_mut(p) {
-                *n -= 1;
-                if *n == 0 {
+            if let Some(a) = self.refreshing.get_mut(p) {
+                // (which one came, whatever was asked of it alone keeps
+                // it showing till the last is in)
+                let alone = a.alone > 0;
+                a.all -= 1;
+                a.alone = a.alone.min(a.all);
+                if a.all == 0 {
                     self.refreshing.remove(p);
+                    if alone {
+                        self.alone_then.insert(p.clone());
+                    }
                 }
             }
         }
@@ -6284,6 +6467,58 @@ fn check_patch(patch: &str, files: &[String]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Where each line of `hunks` comes in the old and new versions: the old
+/// and new line numbers it's at (a removed line at the new line it comes
+/// before, an added one at the old). A line has the same place whatever
+/// the diff's context.
+fn places(hunks: &[diff::Hunk]) -> Vec<Vec<(u32, u32)>> {
+    use argus_core::diff::LineKind;
+    let places = |h: &diff::Hunk| {
+        let (mut old, mut new) = (h.old_start, h.new_start);
+        let at = |l: &diff::Line| {
+            let at = (old, new);
+            old += u32::from(l.kind != LineKind::Add);
+            new += u32::from(l.kind != LineKind::Remove);
+            at
+        };
+        h.lines.iter().map(at).collect()
+    };
+    hunks.iter().map(places).collect()
+}
+
+/// Line `at` (hunk, line) of `old` in `new`, the same file's diff with
+/// other context: the same line at the same place, if it's there.
+fn same_line(old: &[diff::Hunk], new: &[diff::Hunk], at: (usize, usize)) -> Option<(usize, usize)> {
+    let place = *places(old).get(at.0)?.get(at.1)?;
+    let line = &old[at.0].lines[at.1];
+    let places = places(new);
+    let mut found = places.iter().enumerate().flat_map(|(h, ps)| {
+        let here = ps.iter().enumerate().filter(move |(_, p)| **p == place);
+        here.map(move |(i, _)| (h, i))
+    });
+    found.find(|&(h, i)| new[h].lines[i] == *line)
+}
+
+/// `pos` in `old` in `new`, the same file's diff with other context: a
+/// line where it is, or the first after it there when it's not (context
+/// that's gone); a hunk's header (and [`DIFF_START`], the first hunk's),
+/// the hunk its first line is in, or the next: a region of hunks goes by
+/// hunk alone. Past the last line, [`DIFF_END`].
+fn same_place(old: &[diff::Hunk], new: &[diff::Hunk], pos: DiffPos) -> DiffPos {
+    let (h, x) = pos;
+    let line = x.saturating_sub(1) / 2;
+    let Some(&(o, n)) = places(old).get(h).and_then(|ps| ps.get(line)) else {
+        return DIFF_END;
+    };
+    // (a diff's lines go on in both versions at once: each line further
+    // on in one, the other, or both)
+    let after = places(new).into_iter().enumerate().find_map(|(h, ps)| {
+        let i = ps.iter().position(|&(o2, n2)| o2 + n2 >= o + n)?;
+        Some((h, 2 * i + 1))
+    });
+    after.unwrap_or(DIFF_END)
 }
 
 /// A place in a file's diff, in the diff's own order: its hunk, then

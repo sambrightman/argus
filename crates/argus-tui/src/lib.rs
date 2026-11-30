@@ -136,7 +136,11 @@ pub fn run(mut ws: Workspace, opts: Options) -> Result<(), Error> {
             }
             dirty = false;
             let mut left = vec![];
-            if event::poll(wait_for_key(rt.working() || rt.has_results(), busy))? {
+            // (woken in time for a `g` that's waited long enough)
+            let now = std::time::Instant::now();
+            let wait = wait_for_key(rt.working() || rt.has_results(), busy);
+            let wait = app.next_tick(now).map_or(wait, |t| t.min(wait));
+            if event::poll(wait)? {
                 // a resize too
                 dirty = true;
                 if let Event::Key(k) = event::read()?
@@ -146,6 +150,11 @@ pub fn run(mut ws: Workspace, opts: Options) -> Result<(), Error> {
                         left.extend(rt.exec(&mut app, e));
                     }
                 }
+            }
+            let ticked = app.tick(std::time::Instant::now());
+            dirty |= !ticked.is_empty();
+            for e in ticked {
+                left.extend(rt.exec(&mut app, e));
             }
             let (effects, received) = rt.drain(&mut app);
             left.extend(effects);

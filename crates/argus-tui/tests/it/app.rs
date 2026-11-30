@@ -142,23 +142,41 @@ fn navigation_emacs_vi_and_arrows_agree() {
     assert_eq!(app.cursor, 0, "vi gg");
 }
 
+/// `g` waits to see if it's `gg`: with no second `g` in time, or another
+/// key first, it refreshes without moving; `gg` goes to the top without a
+/// refresh.
 #[test]
-fn single_g_refreshes_without_moving() {
+fn single_g_refreshes_once_it_isnt_gg() {
+    use argus_tui::app::GG_WITHIN;
+    use std::time::Instant;
+    let refresh = |fx: &[Effect]| matches!(fx, [Effect::Refresh(p)] if p.len() == 3);
     let (_sb, mut app) = setup("");
     app.cursor = 2;
-    let fx = app.on_key(key('g'));
-    assert!(matches!(fx.as_slice(), [Effect::Refresh(p)] if p.len() == 3));
-    app.on_key(key('j'));
-    app.on_key(key('g'));
-    assert_eq!(app.cursor, 2, "pending g is cleared by other keys");
-    // a second g, not soon after: another refresh, not gg
-    std::thread::sleep(std::time::Duration::from_millis(600));
-    let fx = app.on_key(key('g'));
+    assert!(app.on_key(key('g')).is_empty(), "waiting for a second");
+    let left = app.next_tick(Instant::now());
     assert!(
-        matches!(fx.as_slice(), [Effect::Refresh(p)] if p.len() == 3),
-        "{fx:?}"
+        left.is_some_and(|t| t <= GG_WITHIN && t > GG_WITHIN / 2),
+        "{left:?}"
     );
-    assert_eq!(app.cursor, 2, "not to the top");
+    assert!(app.tick(Instant::now()).is_empty(), "not yet");
+    let fx = app.tick(Instant::now() + GG_WITHIN);
+    assert!(refresh(&fx), "{fx:?}");
+    assert_eq!(app.cursor, 2, "not moved");
+    assert_eq!(app.next_tick(Instant::now()), None, "nothing waiting");
+    assert!(app.tick(Instant::now() + GG_WITHIN).is_empty(), "once");
+    // another key first: the refresh, then that key
+    app.on_key(key('g'));
+    let fx = app.on_key(key('k'));
+    assert!(refresh(&fx), "{fx:?}");
+    assert_eq!(app.cursor, 1, "and the key's own move");
+    assert!(app.tick(Instant::now() + GG_WITHIN).is_empty());
+    // gg: to the top, no refresh then or later
+    app.on_key(key('g'));
+    assert!(app.on_key(key('g')).is_empty());
+    assert_eq!(app.cursor, 0);
+    assert!(app.tick(Instant::now() + GG_WITHIN).is_empty());
+    // C-l: at once
+    assert!(refresh(&app.on_key(ctrl('l'))));
 }
 
 #[test]
@@ -6590,6 +6608,246 @@ fn two_hunks(sb: &Sandbox) {
     write(&d, "f", &changed);
 }
 
+/// `+` and `-` give the diffs more or fewer lines of context, down to
+/// none, and `0` git's 3 again; enough joins two hunks into one. With
+/// none, hunks and lines aren't taken (a patch needs some, as in magit),
+/// files still are; with one, they stage as any other. Marked lines and a
+/// region stay on their lines, however the hunks change around them.
+#[test]
+fn diff_context_grows_shrinks_and_goes_back() {
+    let (sb, mut app) = setup_with("", two_hunks);
+    to_file(&mut app, "f");
+    app.act(Action::ToggleExpand);
+    let headers = |app: &App| -> Vec<String> {
+        let rows = app.rows.iter().filter_map(|r| match r {
+            Row::Detail { line, .. } => Some(line),
+            _ => None,
+        });
+        let shown = rows.map(|l| l.parts.iter().map(|p| p.1.as_str()).collect::<String>());
+        let shown: Vec<String> = shown.map(|s| s.trim().to_string()).collect();
+        shown.into_iter().filter(|s| s.starts_with("@@")).collect()
+    };
+    assert_eq!(headers(&app), ["@@ -1,6 +1,6 @@", "@@ -26,5 +26,6 @@"]);
+    app.on_key(key('-'));
+    assert_eq!(app.message.as_ref().unwrap().0, "diff context: 2 lines");
+    app.on_key(key('-'));
+    assert_eq!(headers(&app), ["@@ -2,3 +2,3 @@", "@@ -28,2 +28,3 @@"]);
+    app.on_key(key('-'));
+    assert_eq!(app.message.as_ref().unwrap().0, "diff context: 0 lines");
+    assert_eq!(headers(&app), ["@@ -3 +3 @@", "@@ -28,0 +29 @@"]);
+    app.on_key(key('-'));
+    assert_eq!(
+        app.message.as_ref().unwrap().0,
+        "diff context: 0 lines already"
+    );
+    app.on_key(key('+'));
+    assert_eq!(app.message.as_ref().unwrap().0, "diff context: 1 line");
+    // a region started, then the diff read with more around it: it
+    // still starts on its line, and kept as marks they stay on theirs
+    app.cursor = diff_row(&app, "line three");
+    app.on_key(ctrl(' '));
+    app.on_key(key('+'));
+    assert_eq!(app.message.as_ref().unwrap().0, "diff context: 2 lines");
+    app.cursor = diff_row(&app, "added");
+    app.on_key(ctrl(' '));
+    assert!(app.region.is_none());
+    assert_eq!(app.marked_lines.len(), 2);
+    assert_eq!(marks_of(&mut app, &["line three", "added"]), "MM");
+    app.on_key(key('0'));
+    assert_eq!(headers(&app), ["@@ -1,6 +1,6 @@", "@@ -26,5 +26,6 @@"]);
+    // the changes 24 lines apart: one hunk with 13 around each, as git
+    // has it (`git diff -U13`; at 12, one line between them)
+    for _ in 3..13 {
+        app.on_key(key('+'));
+    }
+    assert_eq!(headers(&app), ["@@ -1,30 +1,31 @@"]);
+    assert_eq!(marks_of(&mut app, &["line three", "added"]), "MM");
+    app.on_key(key('-'));
+    assert_eq!(headers(&app).len(), 2);
+    for _ in 0..12 {
+        app.on_key(key('-'));
+    }
+    assert_eq!(headers(&app), ["@@ -3 +3 @@", "@@ -28,0 +29 @@"]);
+    assert_eq!(app.marked_lines.len(), 2);
+    assert_eq!(marks_of(&mut app, &["line three", "added"]), "MM");
+    // with none, the marked lines aren't staged, discarded, edited or
+    // stashed, nor a hunk; they stay marked
+    let refused = |app: &App| {
+        app.message
+            .as_ref()
+            .unwrap()
+            .0
+            .contains("the diffs have no context")
+            && app.running.is_empty()
+    };
+    for k in ['s', 'e'] {
+        assert!(app.on_key(key(k)).is_empty(), "{k}");
+        assert!(refused(&app), "{k}");
+    }
+    app.act(Action::DiscardFiles);
+    assert!(refused(&app));
+    let fx = app.act(Action::Stash(StashKind::MarkedFiles));
+    assert!(fx.is_empty(), "{fx:?}");
+    assert!(refused(&app), "{:?}", app.message);
+    app.on_key(ctrl('g'));
+    app.cursor = diff_row(&app, "added");
+    assert!(app.on_key(key('s')).is_empty());
+    assert!(refused(&app));
+    assert_eq!(git_out(&sb.path("dev/dirty"), &["diff", "--cached"]), "");
+    // the file whole still goes
+    to_file(&mut app, "f");
+    let ops = job_ops(&app.on_key(key('s')));
+    assert!(
+        ops.len() == 1 && !matches!(ops[0], Op::Apply { .. }),
+        "{ops:?}"
+    );
+    app.running.clear();
+    // with one, the lines marked again are staged
+    app.on_key(key('+'));
+    for text in ["line three", "added"] {
+        app.cursor = diff_row(&app, text);
+        app.on_key(key(' '));
+    }
+    let (path, op) = apply_op(&app.on_key(key('s')));
+    assert!(finish(&mut app, path, op));
+    let d = sb.path("dev/dirty");
+    let staged = git_out(&d, &["diff", "--cached", "-U0"]);
+    assert!(
+        staged.contains("\n+line three\n") && staged.contains("\n+added\n"),
+        "{staged}"
+    );
+    assert!(!staged.contains("-line 3"), "{staged}");
+}
+
+/// A region of hunks started on a hunk that more context joins to the one
+/// before starts on the hunk they make; one of lines started on context
+/// that less context leaves out starts at the first line after it.
+#[test]
+fn a_region_keeps_its_place_as_hunks_join_and_context_goes() {
+    // changes at lines 3, 20 and after 37: 8 lines around each join the
+    // first two, and the last is then the second hunk, not the third
+    let (_sb, mut app) = setup_with("", three_hunks);
+    to_file(&mut app, "f");
+    app.act(Action::ToggleExpand);
+    for _ in 3..7 {
+        app.on_key(key('+'));
+    }
+    app.cursor = shown_row(&app, "@@ -13,");
+    app.on_key(ctrl(' '));
+    app.on_key(key('+'));
+    app.cursor = diff_row(&app, "added");
+    app.on_key(ctrl(' '));
+    assert_eq!(app.marked_lines.len(), 5, "both hunks, all their lines");
+    // on line 27, with 3 around: with 1, the region starts at the next
+    // line there is, line 28, so back to line 2 it takes the first
+    // hunk's lines, not the added one after line 28
+    let (_sb, mut app) = setup_with("", two_hunks);
+    to_file(&mut app, "f");
+    app.act(Action::ToggleExpand);
+    app.cursor = diff_row(&app, "line 27");
+    app.on_key(ctrl(' '));
+    app.on_key(key('-'));
+    app.on_key(key('-'));
+    app.cursor = diff_row(&app, "line 2");
+    app.on_key(ctrl(' '));
+    assert_eq!(app.marked_lines.len(), 2);
+    assert_eq!(marks_of(&mut app, &["line three", "added"]), "M-");
+}
+
+/// Marks in one file and a region in another of the same repo each stay
+/// on their own lines as the context changes, neither moved by the
+/// other's diff.
+#[test]
+fn marks_and_a_region_in_two_files_keep_to_their_own() {
+    let (_sb, mut app) = setup_with("", |sb| {
+        // (each commit takes all: g first, changed after f's)
+        let d = sb.path("dev/dirty");
+        let lines: String = (1..=30).map(|i| format!("g {i}\n")).collect();
+        write(&d, "g", &lines);
+        commit(&d, "g");
+        two_hunks(sb);
+        write(&d, "g", &lines.replace("g 10\n", "g ten\n"));
+    });
+    to_file(&mut app, "g");
+    app.act(Action::ToggleExpand);
+    app.cursor = diff_row(&app, "g ten");
+    app.on_key(key(' '));
+    to_file(&mut app, "f");
+    app.act(Action::ToggleExpand);
+    app.cursor = diff_row(&app, "line 27");
+    app.on_key(ctrl(' '));
+    app.on_key(key('-'));
+    app.on_key(key('-'));
+    assert_eq!(app.message.as_ref().unwrap().0, "diff context: 1 line");
+    // the region from f's line 28 now (27 gone) back to line 2: f's
+    // first hunk's lines, beside g's mark
+    app.cursor = diff_row(&app, "line 2");
+    app.on_key(ctrl(' '));
+    assert_eq!(app.marked_lines.len(), 3);
+    assert_eq!(marks_of(&mut app, &["g ten", "line three", "added"]), "MM-");
+}
+
+/// A region started on context that less context leaves out starts at
+/// the first line after it, not at a line further on in one version that
+/// comes before it in the other.
+#[test]
+fn a_region_on_lost_context_starts_at_the_next_line_there_is() {
+    // changes at lines 3, 20 and after 37; the region on line 35, which
+    // one line of context leaves out: from line 37, so to line 38 it
+    // takes just the added line
+    let (_sb, mut app) = setup_with("", three_hunks);
+    to_file(&mut app, "f");
+    app.act(Action::ToggleExpand);
+    app.cursor = diff_row(&app, "line 35");
+    app.on_key(ctrl(' '));
+    app.on_key(key('-'));
+    app.on_key(key('-'));
+    app.cursor = diff_row(&app, "line 38");
+    app.on_key(ctrl(' '));
+    assert_eq!(app.marked_lines.len(), 1);
+    assert_eq!(marks_of(&mut app, &["added", "line twenty"]), "M-");
+    // on line 28, with none around: from the added line after it, which
+    // is in the region run back to the first hunk's added line
+    let (_sb, mut app) = setup_with("", two_hunks);
+    to_file(&mut app, "f");
+    app.act(Action::ToggleExpand);
+    app.cursor = diff_row(&app, "line 28");
+    app.on_key(ctrl(' '));
+    for _ in 0..3 {
+        app.on_key(key('-'));
+    }
+    app.cursor = diff_row(&app, "line three");
+    app.on_key(ctrl(' '));
+    assert_eq!(marks_of(&mut app, &["line three", "added"]), "MM");
+    assert_eq!(app.marked_lines.len(), 2);
+}
+
+/// A commit's file diff is read again with the context chosen.
+#[test]
+fn a_commits_diff_follows_the_context() {
+    let (sb, mut app) = setup_with("", |sb| {
+        let f = sb.path("dev/feature");
+        let lines: String = (1..=30).map(|i| format!("c {i}\n")).collect();
+        write(&f, "c", &lines);
+        git(&f, &["add", "c"]);
+        git(&f, &["commit", "-q", "-m", "Add c"]);
+        write(&f, "c", &lines.replace("c 15\n", "c fifteen\n"));
+        git(&f, &["commit", "-q", "-am", "Change c"]);
+    });
+    let f = sb.path("dev/feature");
+    cursor_on_detail(&mut app, "feature", "issue     2 unpushed commit(s)");
+    app.act(Action::ToggleExpand);
+    let id = git(&f, &["rev-parse", "HEAD"]);
+    cursor_on_detail(&mut app, "feature", &format!("      {}", &id[..7]));
+    app.act(Action::ToggleExpand);
+    cursor_on_detail(&mut app, "feature", "          M c");
+    app.act(Action::ToggleExpand);
+    let header = |app: &App| below(app, "          M c", 10)[0].clone();
+    assert_eq!(header(&app), "@@ -12,7 +12,7 @@");
+    app.on_key(key('+'));
+    assert_eq!(header(&app), "@@ -11,9 +11,9 @@");
+}
+
 /// The row of `f`'s diff with this text: a line's, or a hunk's header
 /// (`@@ -1,6`: how it starts).
 fn shown_row(app: &App, text: &str) -> usize {
@@ -12732,6 +12990,70 @@ fn a_repo_refreshed_twice_is_refreshing_until_both_are_in() {
         vec![(c.clone(), reader.read(&c)), (d.clone(), reader.read(&d))],
     );
     assert!(!app.any_refreshing());
+}
+
+/// A refresh of every repo shows in the header alone, with no spinner on
+/// each row, and so do the branch checks it leads to; one asked of a repo
+/// alone meanwhile spins on its row till it's in.
+#[test]
+fn a_refresh_of_every_repo_spins_in_the_header_not_on_rows() {
+    let (_sb, mut app) = setup_with("", twelve_branches);
+    app.ws.check_branches_later();
+    let c = app
+        .ws
+        .entries
+        .iter()
+        .find(|e| e.path.ends_with("clean"))
+        .unwrap()
+        .path
+        .clone();
+    git(&c, &["switch", "-q", "-c", "b99", "main"]);
+    write(&c, "g", "older\n");
+    argus_core::testkit::commit_at(&c, "older", "2019-01-01T12:00:00");
+    git(&c, &["switch", "-q", "main"]);
+    let reader = app.ws.status_reader();
+    // the first column of its row, and the header
+    let lead = |app: &mut App| {
+        let screen = render(app, 100, 20);
+        let line = screen.lines().find(|l| l.contains("clean")).unwrap();
+        line.chars().next().unwrap()
+    };
+    let header = |app: &mut App| render(app, 100, 20).lines().next().unwrap().to_string();
+    let all: Vec<PathBuf> = app.ws.entries.iter().map(|e| e.path.clone()).collect();
+    app.awaiting(&Effect::Refresh(all.clone()));
+    assert!(!app.is_refreshing(&c));
+    assert_ne!(lead(&mut app), '⠋');
+    assert!(header(&mut app).ends_with(" · refreshing 3 repos ⠋"));
+    // its own refresh meanwhile spins on its row, till both are in
+    let alone = Effect::Refresh(vec![c.clone()]);
+    app.awaiting(&alone);
+    assert_eq!(lead(&mut app), '⠋');
+    on_statuses(&mut app, vec![(c.clone(), reader.read(&c))]);
+    assert_eq!(lead(&mut app), '⠋', "one still to come");
+    let fx = on_statuses(&mut app, vec![(c.clone(), reader.read(&c))]);
+    let check = Effect::CheckBranches(vec![c.clone()]);
+    assert!(fx.contains(&check), "{fx:?}");
+    // its branch check, after a refresh of its own: on its row
+    app.awaiting(&check);
+    assert_eq!(lead(&mut app), '⠋');
+    app.on_msg(Msg::Branches(c.clone(), reader.branches(&c)));
+    assert!(!app.is_refreshing(&c));
+    // after a refresh of every repo: in the header only
+    let rest: Vec<_> = all.iter().filter(|p| **p != c).collect();
+    let statuses = rest
+        .iter()
+        .map(|p| ((*p).clone(), reader.read(p)))
+        .collect();
+    on_statuses(&mut app, statuses);
+    assert!(!app.any_refreshing());
+    app.awaiting(&Effect::Refresh(all.clone()));
+    let statuses = all.iter().map(|p| (p.clone(), reader.read(p))).collect();
+    let fx = on_statuses(&mut app, statuses);
+    assert!(fx.contains(&check), "{fx:?}");
+    app.awaiting(&check);
+    assert!(app.any_refreshing() && !app.is_refreshing(&c));
+    assert_ne!(lead(&mut app), '⠋');
+    assert!(header(&mut app).ends_with(" · refreshing 1 repo ⠋"));
 }
 
 /// A repo whose status comes back an error (its `.git` gone) while the

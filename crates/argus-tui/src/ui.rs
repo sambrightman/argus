@@ -234,7 +234,7 @@ fn draw_list(f: &mut Frame, app: &mut App, v: &View, area: Rect) -> Vec<LinkAt> 
         if app.scanning {
             s.push_str(&format!(" · scanning {}", v.icons.spin(v.tick)));
         } else if app.any_refreshing() {
-            // (statuses or branch checks awaited, each repo's row spinning)
+            // (statuses or branch checks awaited; asked of every repo, only here)
             let n = app.refreshing_count();
             s.push_str(&format!(
                 " · refreshing {n} {} {}",
@@ -821,6 +821,7 @@ pub fn help_lines() -> Vec<(String, String)> {
             "e",
             "in a diff: edit the hunk, line or marked lines, then stage (or unstage)",
         ),
+        ("+ - 0", "more / fewer lines of context in diffs, or git's 3"),
         (
             "i",
             "add untracked files (marked, else current) to a .gitignore…",

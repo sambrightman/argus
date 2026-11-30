@@ -240,9 +240,22 @@ pub struct DiffError {
     pub message: String,
 }
 
+/// Lines of context around each change by default, as git shows them.
+pub const CONTEXT: u32 = 3;
+
 /// The `side` changes of `path` (relative to the work tree) in the repo at
-/// `repo`, with 3 lines of context.
+/// `repo`, with [`CONTEXT`] lines of context.
 pub fn file_diff(repo: &Path, path: &str, side: Side) -> Result<FileDiff, DiffError> {
+    file_diff_with(repo, path, side, CONTEXT)
+}
+
+/// [`file_diff`] with `context` lines of context around each change.
+pub fn file_diff_with(
+    repo: &Path,
+    path: &str,
+    side: Side,
+    context: u32,
+) -> Result<FileDiff, DiffError> {
     let side_name = match side {
         Side::Unstaged => "unstaged",
         Side::Staged => "staged",
@@ -255,11 +268,16 @@ pub fn file_diff(repo: &Path, path: &str, side: Side) -> Result<FileDiff, DiffEr
                 crate::paths::contract_tilde(repo)
             )
         },
-        || read_file_diff(repo, path, side),
+        || read_file_diff(repo, path, side, context),
     )
 }
 
-fn read_file_diff(repo: &Path, path: &str, side: Side) -> Result<FileDiff, DiffError> {
+fn read_file_diff(
+    repo: &Path,
+    path: &str,
+    side: Side,
+    context: u32,
+) -> Result<FileDiff, DiffError> {
     let err = |e: &dyn std::fmt::Display| DiffError {
         path: path.to_string(),
         message: e.to_string(),
@@ -299,13 +317,24 @@ fn read_file_diff(repo: &Path, path: &str, side: Side) -> Result<FileDiff, DiffE
             ((old.0, kind(Some(old.1))), (new.0, kind(Some(new.1))), None)
         }
     };
-    blob_diff(&repo, rela, old, new, new_root).map_err(|e| err(&e))
+    blob_diff(&repo, rela, old, new, new_root, context).map_err(|e| err(&e))
 }
 
 /// The changes `commit` (any revision) made to `path` against its first
-/// parent (an empty file for a root commit), with 3 lines of context. A
-/// rename is given as `old -> new`, as [`crate::history`] lists it.
+/// parent (an empty file for a root commit), with [`CONTEXT`] lines of
+/// context. A rename is given as `old -> new`, as [`crate::history`] lists
+/// it.
 pub fn commit_file_diff(repo: &Path, commit: &str, path: &str) -> Result<FileDiff, DiffError> {
+    commit_file_diff_with(repo, commit, path, CONTEXT)
+}
+
+/// [`commit_file_diff`] with `context` lines of context around each change.
+pub fn commit_file_diff_with(
+    repo: &Path,
+    commit: &str,
+    path: &str,
+    context: u32,
+) -> Result<FileDiff, DiffError> {
     crate::trace::timed(
         "diff",
         |_| {
@@ -314,11 +343,16 @@ pub fn commit_file_diff(repo: &Path, commit: &str, path: &str) -> Result<FileDif
                 crate::paths::contract_tilde(repo)
             )
         },
-        || read_commit_file_diff(repo, commit, path),
+        || read_commit_file_diff(repo, commit, path, context),
     )
 }
 
-fn read_commit_file_diff(repo: &Path, commit: &str, path: &str) -> Result<FileDiff, DiffError> {
+fn read_commit_file_diff(
+    repo: &Path,
+    commit: &str,
+    path: &str,
+    context: u32,
+) -> Result<FileDiff, DiffError> {
     let err = |e: &dyn std::fmt::Display| DiffError {
         path: path.to_string(),
         message: e.to_string(),
@@ -345,7 +379,7 @@ fn read_commit_file_diff(repo: &Path, commit: &str, path: &str) -> Result<FileDi
         .and_then(|p| repo.find_commit(p).ok())
         .and_then(|p| p.tree().ok());
     let old = entry(parent, old_path);
-    blob_diff(&repo, new_path.into(), old, new, None).map_err(|e| err(&e))
+    blob_diff(&repo, new_path.into(), old, new, None, context).map_err(|e| err(&e))
 }
 
 /// The diff between two versions of `rela` (a null id: missing), the new
@@ -356,6 +390,7 @@ fn blob_diff(
     old: (gix::ObjectId, EntryKind),
     new: (gix::ObjectId, EntryKind),
     new_root: Option<std::path::PathBuf>,
+    context: u32,
 ) -> Result<FileDiff, Box<dyn std::error::Error + Send + Sync>> {
     let mut cache = repo.diff_resource_cache(
         Mode::ToGitUnlessBinaryToTextIsPresent,
@@ -397,7 +432,7 @@ fn blob_diff(
         exact: true,
     };
     let (hunks, exact) =
-        UnifiedDiff::new(&diff, &input, collect, ContextSize::symmetrical(3)).consume()?;
+        UnifiedDiff::new(&diff, &input, collect, ContextSize::symmetrical(context)).consume()?;
     Ok(match (converted, exact) {
         (true, _) => FileDiff::Converted(hunks),
         (false, true) => FileDiff::Text(hunks),

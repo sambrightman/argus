@@ -85,6 +85,14 @@ deferred.
 - **GitLab/Gitea forges** (implement `argus_core::forge::Forge`); a **jj
   backend**.
 - **`argus-server`** (axum, JSON over the same `Workspace`).
+- **Key layers, as magit's:** keys in layers (as evil-collection
+  rebinds magit for vi), so a vi layer could have `k` up and `x`
+  discard, and an Emacs one magit's own `k` discard; today one map mixes
+  both (`j`/`k` and `C-n`/`C-p` move, `K` discards).
+- **Function names in hunk headers**, as git writes them after `@@ … @@`
+  (the line before the hunk that a diff driver's `xfuncname` matches,
+  else the last starting with a letter, `_` or `$`). gix's unified diff
+  doesn't say it (its `HunkHeader` has the ranges only).
 - **Filesystem watching** for live refresh (not for now). Today: `g`, and
   after each operation.
 - **Python bindings** to `argus-core` (pyo3/maturin), for scripting over
@@ -186,6 +194,16 @@ deferred.
     rewrites the index on every status while such an entry is there,
     with nothing new to write. argus refreshes with
     `git update-index --refresh` meanwhile.
+  - **Collapsing untracked folders:** gix reported a folder holding only
+    ignored files and empty folders as untracked, where git shows
+    nothing, so argus asks gix for each untracked file
+    (`EmissionMode::Matching`) and folds them into folders itself
+    (`collapse_untracked` in `status.rs`). Fixed upstream in
+    GitoxideLabs/gitoxide#3255 (merged 2026-11-30, 43687a6). Once a gix
+    release has it, use gix's `CollapseDirectory` instead, and compare
+    the output and timing over real repos. Its new look inside ignored
+    folders (`skip_ignored_directory_checks`) runs only when ignored
+    files are asked for collapsed, which argus doesn't.
 
 ## Known gaps
 
