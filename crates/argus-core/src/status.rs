@@ -376,6 +376,10 @@ pub struct RepoStatus {
     /// Whether `git pull` could integrate the upstream; only computed when
     /// the current branch has diverged from it (ahead *and* behind).
     pub integration: Option<Integration>,
+    /// `diff.context` as configured: the lines of context around each
+    /// change in its diffs (none when unset or not a count, for git's 3).
+    #[serde(skip)]
+    pub diff_context: Option<u32>,
 }
 
 /// Predicted outcome of pulling a diverged branch.
@@ -1068,6 +1072,7 @@ pub fn status_of(repo: &gix::Repository, opts: StatusOptions) -> Result<RepoStat
         locked: repo.kind() == gix::repository::Kind::LinkedWorkTree
             && repo.git_dir().join("locked").symlink_metadata().is_ok(),
         submodule: repo.kind() == gix::repository::Kind::Submodule,
+        diff_context: diff_context(repo),
         integration,
     })
 }
@@ -1145,6 +1150,12 @@ fn pull_by(repo: &gix::Repository, branch: &str) -> Result<PullBy, String> {
         None if ff.is_some() => Ok(PullBy::Merge),
         None => Err("git pull would refuse: set pull.rebase (or pull.ff) to choose".into()),
     }
+}
+
+/// `diff.context` as configured, when it's a count of lines.
+fn diff_context(repo: &gix::Repository) -> Option<u32> {
+    let n = repo.config_snapshot().try_integer("diff.context").ok()??;
+    u32::try_from(n).ok()
 }
 
 fn head_of(head: &gix::Head<'_>) -> Head {

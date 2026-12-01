@@ -6629,25 +6629,37 @@ fn diff_context_grows_shrinks_and_goes_back() {
     };
     assert_eq!(headers(&app), ["@@ -1,6 +1,6 @@", "@@ -26,5 +26,6 @@"]);
     app.on_key(key('-'));
-    assert_eq!(app.message.as_ref().unwrap().0, "diff context: 2 lines");
+    assert_eq!(
+        app.message.as_ref().unwrap().0,
+        "diff context in acme/dirty: 2 lines"
+    );
     app.on_key(key('-'));
     assert_eq!(headers(&app), ["@@ -2,3 +2,3 @@", "@@ -28,2 +28,3 @@"]);
     app.on_key(key('-'));
-    assert_eq!(app.message.as_ref().unwrap().0, "diff context: 0 lines");
+    assert_eq!(
+        app.message.as_ref().unwrap().0,
+        "diff context in acme/dirty: 0 lines"
+    );
     assert_eq!(headers(&app), ["@@ -3 +3 @@", "@@ -28,0 +29 @@"]);
     app.on_key(key('-'));
     assert_eq!(
         app.message.as_ref().unwrap().0,
-        "diff context: 0 lines already"
+        "diff context in acme/dirty: 0 lines already"
     );
     app.on_key(key('+'));
-    assert_eq!(app.message.as_ref().unwrap().0, "diff context: 1 line");
+    assert_eq!(
+        app.message.as_ref().unwrap().0,
+        "diff context in acme/dirty: 1 line"
+    );
     // a region started, then the diff read with more around it: it
     // still starts on its line, and kept as marks they stay on theirs
     app.cursor = diff_row(&app, "line three");
     app.on_key(ctrl(' '));
     app.on_key(key('+'));
-    assert_eq!(app.message.as_ref().unwrap().0, "diff context: 2 lines");
+    assert_eq!(
+        app.message.as_ref().unwrap().0,
+        "diff context in acme/dirty: 2 lines"
+    );
     app.cursor = diff_row(&app, "added");
     app.on_key(ctrl(' '));
     assert!(app.region.is_none());
@@ -6719,6 +6731,86 @@ fn diff_context_grows_shrinks_and_goes_back() {
     assert!(!staged.contains("-line 3"), "{staged}");
 }
 
+/// Each repo's diffs start with the context its `diff.context` sets, or
+/// git's 3; `+`, `-` and `0` change only the cursor's repo's, as magit's
+/// keys do only the buffer's, and `0` goes back to what it was set to.
+/// Taking hunks with none is refused only where there's none.
+#[test]
+fn each_repo_has_its_own_diff_context() {
+    let (sb, mut app) = setup_with("", |sb| {
+        two_hunks(sb);
+        let d = sb.path("dev/feature");
+        git(&d, &["config", "diff.context", "1"]);
+        let lines: String = (1..=30).map(|i| format!("h {i}\n")).collect();
+        write(&d, "h.txt", &lines);
+        commit(&d, "h");
+        let changed = lines
+            .replace("h 3\n", "h three\n")
+            .replace("h 28\n", "h 28\nh added\n");
+        write(&d, "h.txt", &changed);
+    });
+    let headers = |app: &App| -> Vec<String> {
+        let rows = app.rows.iter().filter_map(|r| match r {
+            Row::Detail { line, .. } => Some(line),
+            _ => None,
+        });
+        let shown = rows.map(|l| l.parts.iter().map(|p| p.1.as_str()).collect::<String>());
+        let shown: Vec<String> = shown.map(|s| s.trim().to_string()).collect();
+        shown.into_iter().filter(|s| s.starts_with("@@")).collect()
+    };
+    to_file(&mut app, "f");
+    app.act(Action::ToggleExpand);
+    app.cursor = repo_row(&app, &sb.path("dev/feature"));
+    app.on_key(code(KeyCode::Tab));
+    to_file(&mut app, "h.txt");
+    app.act(Action::ToggleExpand);
+    let dirty_at_3 = ["@@ -1,6 +1,6 @@", "@@ -26,5 +26,6 @@"];
+    assert_eq!(
+        headers(&app),
+        [&dirty_at_3[..], &["@@ -2,3 +2,3 @@", "@@ -28,2 +28,3 @@"]].concat()
+    );
+    app.on_key(key('+'));
+    assert_eq!(
+        app.message.as_ref().unwrap().0,
+        "diff context in acme/feature: 2 lines"
+    );
+    let feature_at_2 = ["@@ -1,5 +1,5 @@", "@@ -27,4 +27,5 @@"];
+    assert_eq!(headers(&app), [&dirty_at_3[..], &feature_at_2].concat());
+    app.cursor = diff_row(&app, "added");
+    app.on_key(key('-'));
+    assert_eq!(
+        app.message.as_ref().unwrap().0,
+        "diff context in acme/dirty: 2 lines"
+    );
+    assert_eq!(
+        headers(&app),
+        [&["@@ -1,5 +1,5 @@", "@@ -27,4 +27,5 @@"][..], &feature_at_2].concat()
+    );
+    app.on_key(key('0'));
+    assert_eq!(
+        app.message.as_ref().unwrap().0,
+        "diff context in acme/dirty: 3 lines, git's default"
+    );
+    app.cursor = diff_row(&app, "h added");
+    app.on_key(key('0'));
+    assert_eq!(
+        app.message.as_ref().unwrap().0,
+        "diff context in acme/feature: 1 line, its diff.context"
+    );
+    app.on_key(key('0'));
+    assert_eq!(
+        app.message.as_ref().unwrap().0,
+        "diff context in acme/feature: 1 line, its diff.context already"
+    );
+    // none in feature: its lines aren't staged, dirty's are
+    app.on_key(key('-'));
+    assert!(app.on_key(key('s')).is_empty());
+    assert!(app.message.as_ref().unwrap().0.contains("no context"));
+    app.cursor = diff_row(&app, "added");
+    let (path, _) = apply_op(&app.on_key(key('s')));
+    assert_eq!(path, sb.path("dev/dirty"));
+}
+
 /// A region of hunks started on a hunk that more context joins to the one
 /// before starts on the hunk they make; one of lines started on context
 /// that less context leaves out starts at the first line after it.
@@ -6778,7 +6870,10 @@ fn marks_and_a_region_in_two_files_keep_to_their_own() {
     app.on_key(ctrl(' '));
     app.on_key(key('-'));
     app.on_key(key('-'));
-    assert_eq!(app.message.as_ref().unwrap().0, "diff context: 1 line");
+    assert_eq!(
+        app.message.as_ref().unwrap().0,
+        "diff context in acme/dirty: 1 line"
+    );
     // the region from f's line 28 now (27 gone) back to line 2: f's
     // first hunk's lines, beside g's mark
     app.cursor = diff_row(&app, "line 2");

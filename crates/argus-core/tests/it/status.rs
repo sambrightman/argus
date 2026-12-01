@@ -2091,3 +2091,17 @@ fn a_refresh_waits_a_little_for_the_index_lock() {
     assert_eq!(st(&r).changes.stale, 0);
     assert!(refresh_index(&sb.root().join("nowhere")).is_err());
 }
+
+/// `diff.context` as configured, when it's a count of lines: none unset,
+/// negative or not a number (git refuses those, and argus shows git's 3).
+#[test]
+fn diff_context_is_read_when_its_a_count() {
+    let sb = Sandbox::new();
+    sb.remote("acme", "widget");
+    let r = sb.clone_as_github("acme", "widget", "dev/widget");
+    assert_eq!(st(&r).diff_context, None);
+    for (value, read) in [("0", Some(0)), ("7", Some(7)), ("-1", None), ("lots", None)] {
+        git(&r, &["config", "diff.context", value]);
+        assert_eq!(st(&r).diff_context, read, "{value}");
+    }
+}

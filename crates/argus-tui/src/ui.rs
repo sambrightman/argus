@@ -821,7 +821,7 @@ pub fn help_lines() -> Vec<(String, String)> {
             "e",
             "in a diff: edit the hunk, line or marked lines, then stage (or unstage)",
         ),
-        ("+ - 0", "more / fewer lines of context in diffs, or git's 3"),
+        ("+ - 0", "more / fewer lines of context in this repo's diffs, or as configured"),
         (
             "i",
             "add untracked files (marked, else current) to a .gitignore…",

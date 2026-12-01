@@ -813,9 +813,11 @@ pub struct App {
     unfold_cache: HashMap<(PathBuf, Expand, usize), Vec<DetailLine>>,
     /// The stash switches for this session.
     pub stash: StashConfig,
-    /// Lines of context around each change in the diffs shown, for this
-    /// session (`+`, `-`, `0` back to git's 3).
-    pub diff_context: u32,
+    /// Lines of context around each change in a repo's diffs, by repo,
+    /// where `+` or `-` changed it this session; the others have what
+    /// their `diff.context` says, or git's 3 (`0` goes back). See
+    /// [`Self::context_of`].
+    pub diff_context: HashMap<PathBuf, u32>,
     pub running: HashMap<PathBuf, String>,
     /// For each repo, its statuses and branch checks asked for and not in
     /// yet: while any are, it shows as being refreshed (what it showed
@@ -917,7 +919,7 @@ impl App {
             diffs: HashMap::new(),
             unfold_cache: HashMap::new(),
             stash,
-            diff_context: diff::CONTEXT,
+            diff_context: HashMap::new(),
             running: HashMap::new(),
             refreshing: HashMap::new(),
             alone_then: HashSet::new(),
@@ -1166,6 +1168,10 @@ impl App {
                 let mut diff = false;
                 let open = line.folds() && is_open(&line.id);
                 if let Some(s) = e.status().filter(|_| open) {
+                    // (as context_of, from the fields: the caches are
+                    // borrowed below)
+                    let set = self.diff_context.get(&e.path).copied();
+                    let context = set.or(s.diff_context).unwrap_or(diff::CONTEXT);
                     let changed = line.file.as_ref().zip(line.section);
                     match (&line.expand, changed) {
                         (Some(Expand::Repo(rel)), _) => {
@@ -1190,9 +1196,7 @@ impl App {
                             let rows = self
                                 .unfold_cache
                                 .entry((e.path.clone(), x.clone(), indent))
-                                .or_insert_with(|| {
-                                    unfold(&e.path, s, x, indent, self.diff_context)
-                                });
+                                .or_insert_with(|| unfold(&e.path, s, x, indent, context));
                             // (the sections' files have diffs of their
                             // own to unfold, as far in as they are)
                             // (a diff is two in from its file, as under
@@ -1206,8 +1210,7 @@ impl App {
                             diff = matches!(x, Expand::CommitFile(..));
                         }
                         (None, Some((f, section))) if line.diff.is_none() => {
-                            let rows =
-                                diff_rows(&mut self.diffs, &e.path, f, section, self.diff_context);
+                            let rows = diff_rows(&mut self.diffs, &e.path, f, section, context);
                             below.extend(rows.into_iter().map(|l| (r, pad, padded(l, pad))));
                             diff = true;
                         }
@@ -1967,22 +1970,43 @@ impl App {
                 }];
             }
             MoreContext | LessContext | DefaultContext => {
-                let n = match a {
-                    MoreContext => self.diff_context.saturating_add(1),
-                    LessContext => self.diff_context.saturating_sub(1),
-                    _ => diff::CONTEXT,
+                // (the repo the cursor is in, as magit's are by buffer)
+                let Some(repo) = self.current_path() else {
+                    self.info("no repo here to change the diffs of");
+                    return vec![];
                 };
-                let said = format!(
-                    "diff context: {n} {}",
-                    if n == 1 { "line" } else { "lines" }
+                let was = self.context_of(&repo);
+                match a {
+                    MoreContext => drop(
+                        self.diff_context
+                            .insert(repo.clone(), was.saturating_add(1)),
+                    ),
+                    LessContext => drop(
+                        self.diff_context
+                            .insert(repo.clone(), was.saturating_sub(1)),
+                    ),
+                    _ => drop(self.diff_context.remove(&repo)),
+                }
+                let n = self.context_of(&repo);
+                let mut said = format!(
+                    "diff context in {}: {n} {}",
+                    self.name_of(&repo),
+                    plural(n as usize, "line", "lines")
                 );
-                if n == self.diff_context {
+                if a == DefaultContext {
+                    let configured = self.configured_context(&repo).is_some();
+                    said += if configured {
+                        ", its diff.context"
+                    } else {
+                        ", git's default"
+                    };
+                }
+                if n == was {
                     self.info(format!("{said} already"));
                 } else {
-                    self.diff_context = n;
-                    let went = self.recontext();
+                    let went = self.recontext(&repo);
                     self.unfold_cache
-                        .retain(|k, _| !matches!(k.1, Expand::CommitFile(..)));
+                        .retain(|k, _| k.0 != repo || !matches!(k.1, Expand::CommitFile(..)));
                     self.rebuild();
                     self.info(match went {
                         Some(went) => format!("{said} · {went}"),
@@ -3827,7 +3851,7 @@ impl App {
     /// `file`'s diff on `side` when it's text, read if it hasn't been.
     fn text_diff(&mut self, repo: &Path, file: &str, side: Side) -> Option<&Vec<diff::Hunk>> {
         let key = (repo.to_path_buf(), file.to_string(), side);
-        let context = self.diff_context;
+        let context = self.context_of(repo);
         let read = || diff::file_diff_with(repo, file, side, context).map_err(|e| e.to_string());
         match self.diffs.entry(key).or_insert_with(read) {
             Ok(FileDiff::Text(hunks)) => Some(hunks),
@@ -3874,23 +3898,25 @@ impl App {
     /// kept. A file whose diff changed otherwise meanwhile (a line marked
     /// no longer there) is left to [`Self::reread_diffs`], which drops
     /// them and says so.
-    fn recontext(&mut self) -> Option<String> {
+    fn recontext(&mut self, repo: &Path) -> Option<String> {
         type Key = (PathBuf, String, Side);
         let mut pointed: BTreeSet<Key> = BTreeSet::new();
         pointed.extend(
             self.marked_lines
                 .iter()
+                .filter(|k| k.0 == repo)
                 .map(|k| (k.0.clone(), k.1.clone(), k.2)),
         );
-        let region = self.region.as_ref().filter(|r| r.unit != Unit::Files);
+        let region = self.region.as_ref();
+        let region = region.filter(|r| r.unit != Unit::Files && r.repo == repo);
         pointed.extend(region.map(|r| (r.repo.clone(), r.file.clone(), r.side)));
         for key in pointed {
             let Some(Ok(FileDiff::Text(old))) = self.diffs.get(&key) else {
                 continue;
             };
             let old = old.clone();
-            let Ok(FileDiff::Text(new)) =
-                diff::file_diff_with(&key.0, &key.1, key.2, self.diff_context)
+            let context = self.context_of(&key.0);
+            let Ok(FileDiff::Text(new)) = diff::file_diff_with(&key.0, &key.1, key.2, context)
             else {
                 continue;
             };
@@ -3918,7 +3944,20 @@ impl App {
             }
             self.diffs.insert(key, Ok(FileDiff::Text(new)));
         }
-        self.reread_diffs(|_| true)
+        self.reread_diffs(|p| p == repo)
+    }
+
+    /// Lines of context around each change in `repo`'s diffs: as `+` or
+    /// `-` left it, else as its `diff.context` says, else git's 3.
+    pub fn context_of(&self, repo: &Path) -> u32 {
+        let set = self.diff_context.get(repo).copied();
+        set.or_else(|| self.configured_context(repo))
+            .unwrap_or(diff::CONTEXT)
+    }
+
+    /// `repo`'s `diff.context`, as its last status read it.
+    fn configured_context(&self, repo: &Path) -> Option<u32> {
+        self.ws.get(repo)?.status()?.diff_context
     }
 
     /// The diffs read for the repos `of` are forgotten, to be read again
@@ -3934,7 +3973,7 @@ impl App {
         let region = self.region.as_ref().filter(|r| of(&r.repo));
         pointed.extend(region.map(|r| (r.repo.clone(), r.file.clone(), r.side)));
         let same = |key: &Key| {
-            let now = diff::file_diff_with(&key.0, &key.1, key.2, self.diff_context)
+            let now = diff::file_diff_with(&key.0, &key.1, key.2, self.context_of(&key.0))
                 .map_err(|e| e.to_string());
             self.diffs.get(key) == Some(&now)
         };
@@ -4581,7 +4620,9 @@ impl App {
             self.info(why);
             return vec![];
         }
-        if self.diff_context == 0 && targets.iter().any(|t| matches!(t, Target::Hunk { .. })) {
+        let bare =
+            |t: &Target| matches!(t, Target::Hunk { repo, .. } if self.context_of(repo) == 0);
+        if targets.iter().any(bare) {
             self.info(NO_CONTEXT);
             return vec![];
         }
@@ -5142,7 +5183,7 @@ impl App {
             self.info("e edits a hunk or lines of a file's diff (Tab on a file shows it)");
             return vec![];
         };
-        if self.diff_context == 0 {
+        if chosen.keys().any(|k| self.context_of(&k.0) == 0) {
             self.info(NO_CONTEXT);
             return vec![];
         }
@@ -5570,7 +5611,7 @@ impl App {
                     hunks.entry(h).or_default().push(at);
                 }
             }
-            if self.diff_context == 0 && !chosen.is_empty() {
+            if self.context_of(&repo) == 0 && !chosen.is_empty() {
                 return Err(NO_CONTEXT.into());
             }
             let (mut stage, mut discard, mut n) = (String::new(), String::new(), 0);
