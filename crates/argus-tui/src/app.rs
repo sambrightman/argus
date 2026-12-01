@@ -2005,8 +2005,7 @@ impl App {
                     self.info(format!("{said} already"));
                 } else {
                     let went = self.recontext(&repo);
-                    self.unfold_cache
-                        .retain(|k, _| k.0 != repo || !matches!(k.1, Expand::CommitFile(..)));
+                    self.forget_commit_diffs(&repo);
                     self.rebuild();
                     self.info(match went {
                         Some(went) => format!("{said} · {went}"),
@@ -3899,18 +3898,7 @@ impl App {
     /// no longer there) is left to [`Self::reread_diffs`], which drops
     /// them and says so.
     fn recontext(&mut self, repo: &Path) -> Option<String> {
-        type Key = (PathBuf, String, Side);
-        let mut pointed: BTreeSet<Key> = BTreeSet::new();
-        pointed.extend(
-            self.marked_lines
-                .iter()
-                .filter(|k| k.0 == repo)
-                .map(|k| (k.0.clone(), k.1.clone(), k.2)),
-        );
-        let region = self.region.as_ref();
-        let region = region.filter(|r| r.unit != Unit::Files && r.repo == repo);
-        pointed.extend(region.map(|r| (r.repo.clone(), r.file.clone(), r.side)));
-        for key in pointed {
+        for key in self.pointed_into(repo) {
             let Some(Ok(FileDiff::Text(old))) = self.diffs.get(&key) else {
                 continue;
             };
@@ -3945,6 +3933,28 @@ impl App {
             self.diffs.insert(key, Ok(FileDiff::Text(new)));
         }
         self.reread_diffs(|p| p == repo)
+    }
+
+    /// The diffs of `repo` that marked lines or a region point into.
+    fn pointed_into(&self, repo: &Path) -> BTreeSet<(PathBuf, String, Side)> {
+        let mut pointed = BTreeSet::new();
+        pointed.extend(
+            self.marked_lines
+                .iter()
+                .filter(|k| k.0 == repo)
+                .map(|k| (k.0.clone(), k.1.clone(), k.2)),
+        );
+        let region = self.region.as_ref();
+        let region = region.filter(|r| r.unit != Unit::Files && r.repo == repo);
+        pointed.extend(region.map(|r| (r.repo.clone(), r.file.clone(), r.side)));
+        pointed
+    }
+
+    /// The commit diffs unfolded in `repo` forgotten, to be read again
+    /// with its context now.
+    fn forget_commit_diffs(&mut self, repo: &Path) {
+        self.unfold_cache
+            .retain(|k, _| k.0 != repo || !matches!(k.1, Expand::CommitFile(..)));
     }
 
     /// Lines of context around each change in `repo`'s diffs: as `+` or

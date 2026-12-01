@@ -47,4 +47,9 @@ exclude_re = [
     # they differ only at exactly 300ms, to the nanosecond, which no
     # keypress or test hits (the test can't know when the `g` was pressed)
     'crates/argus-tui/src/app\.rs:\d+:\d+: replace >= with > in App::tick$',
+    # only work saved, with each repo's diff context its own: a region in
+    # another repo re-read too, or every commit diff of other repos, or all
+    # of this one's unfolding, are read again as they were
+    'crates/argus-tui/src/app\.rs:\d+:\d+: replace && with \|\| in App::pointed_into$',
+    'crates/argus-tui/src/app\.rs:\d+:\d+: replace \|\| with && in App::forget_commit_diffs$',
 ]
