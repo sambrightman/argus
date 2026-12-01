@@ -24,6 +24,29 @@ deferred.
   icons for off the default branch and the two worktree issues were
   picked without a font to check them in; acceptable as they are).
 
+- **Perf testing for contention.** On the 32-core Linux box (glibc,
+  ~500 repos, a scan at 750–800ms), where threads wait rather than work
+  is thought the biggest remaining gain: measure a scan with `strace -f
+  -c` (syscalls, futex waits) and `perf sched` / `perf lock`, then cut
+  what's shared. Related: contention for each step, under offered.
+- **A picture of the TUI in the README:** an SVG of it (say rendered
+  from `argus demo`), near the top.
+- **Mark the repos with a tag in one step.** Today it's two: filter to
+  them (`/ #tag`), then mark all listed (`M`). Tagging the marked repos
+  is there already (the Tag menu acts on them).
+- **More operations on the marked repos.** Beside `s`, `u` and `K`
+  (below), these take one repo and say so: checking out (`b b`, `b -`:
+  a branch of one name across them could), reset, fix up and squash
+  (`X`, picking a commit: one repo's by nature), amend, add a remote,
+  picking a stash to pop or drop, changing the default branch on the
+  forge (`argus forge default` takes many already). Go through them for
+  which make sense for several, and what's asked first.
+- **Basic submodule commands,** beyond what the fixes do (`git submodule
+  update` puts a moved or missing one back): add one (URL, path),
+  remove one (`git submodule deinit`, `git rm`, and its folder under
+  `.git/modules`, asked first), init, sync (after a URL changed in
+  `.gitmodules`), set its URL or branch.
+
 ## Offered, not decided
 
 - **A review of the wording** of messages, prompts and the help
