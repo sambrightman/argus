@@ -928,6 +928,10 @@ pub fn describe(i: &Issue, default: Option<&str>) -> (Role, String) {
                 "{n} worktree record(s) whose folder is gone: their branches count as checked out"
             ),
         ),
+        Issue::StaleRemoteRefs(n) => (
+            Role::Warning,
+            format!("{n} remote branch(es) the remote no longer has: prune to forget them"),
+        ),
     }
 }
 
@@ -941,6 +945,7 @@ fn manual_keys(kind: FixKind) -> &'static str {
         FixKind::AddRemote => "P r",
         FixKind::DeleteBranches => "b x",
         FixKind::RemoveWorktree => "x W",
+        FixKind::PruneRemoteRefs => "x o",
         _ => "x x",
     }
 }

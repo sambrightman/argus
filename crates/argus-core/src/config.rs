@@ -477,7 +477,7 @@ impl FixConfig {
         }
         vec![format!(
             "[fix] auto lists {}, which need input or confirmation, so are never automatic: \
-             they're left out (choose them from the TUI's menus, or `argus fix -k` for abort, delete-branches and remove-worktree)",
+             they're left out (choose them from the TUI's menus, or `argus fix -k` for abort, delete-branches, remove-worktree and prune-remote-refs)",
             manual.join(", ")
         )]
     }
@@ -535,7 +535,7 @@ pub struct UiConfig {
     /// Per-icon overrides on top of the set, by name: favourite, new,
     /// ignored, snoozed, branch, detached, detached_commits, ahead, behind, staged, unstaged,
     /// untracked, conflict, stash, in_progress, gone, no_upstream, no_remote, branches, off_default,
-    /// finished_worktree, stale_worktrees,
+    /// finished_worktree, stale_worktrees, stale_remote_refs,
     /// error, pull, worktree, submodule; and in the interface: spinner (one
     /// frame per character), marked, partly_marked, marked_repo, divider (repeated, between a menu's parts), folded and unfolded (before a message holding more), ok, failed, celebrate, and the ignore
     /// menu's issue states issue_counted, issue_pinned, issue_ignored.

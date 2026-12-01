@@ -22,6 +22,7 @@ pub mod paths;
 pub mod pull;
 pub mod reach;
 pub mod remember;
+pub mod remotes;
 pub mod rules;
 pub mod runner;
 pub mod state;

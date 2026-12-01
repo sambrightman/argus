@@ -458,6 +458,8 @@ pub fn fix_key(kind: argus_core::fix::FixKind) -> char {
         SubmoduleUpdate => 'S',
         PruneWorktrees => 'w',
         RemoveWorktree => 'W',
+        RenameToDefault => 'n',
+        PruneRemoteRefs => 'o',
     }
 }
 

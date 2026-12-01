@@ -121,6 +121,7 @@ pub fn issue_icon<'a>(issue: &Issue, i: &'a Icons) -> &'a str {
         Issue::NoRemote => &i.no_remote,
         Issue::StaleWorktrees(_) => &i.stale_worktrees,
         Issue::FinishedWorktree => &i.finished_worktree,
+        Issue::StaleRemoteRefs(_) => &i.stale_remote_refs,
     }
 }
 
@@ -197,6 +198,7 @@ pub fn state(e: &Entry, i: &Icons) -> Vec<Badge> {
             Issue::NonDefaultBranch => push(Role::Branch, icon.to_string()),
             Issue::FinishedWorktree => push(Role::Branch, icon.to_string()),
             Issue::StaleWorktrees(n) => push(Role::Warning, format!("{icon}{n}")),
+            Issue::StaleRemoteRefs(n) => push(Role::Warning, format!("{icon}{n}")),
             // shown above, from the status
             _ => {}
         }

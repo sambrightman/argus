@@ -176,6 +176,18 @@ pub enum Op {
     CommitAll {
         message: String,
     },
+    /// Delete remote-tracking refs (full names) whose branch the remote no
+    /// longer has, as `git remote prune` would, those alone.
+    DeleteRemoteRefs {
+        refs: Vec<String>,
+    },
+    /// Rename a branch and set its upstream: the old default branch to the
+    /// new one, after the remote's default moved.
+    RenameBranch {
+        from: String,
+        to: String,
+        upstream: String,
+    },
     /// Fast-forward a local branch that is not checked out to its upstream.
     FastForward {
         branch: String,
@@ -295,6 +307,10 @@ impl Op {
                 v(&["branch", how, "--", branch])
             }
             Op::PruneWorktrees => v(&["worktree", "prune"]),
+            // the refs on stdin (see `run`)
+            Op::DeleteRemoteRefs { .. } => v(&["update-ref", "--stdin"]),
+            // and the upstream after (see `run`)
+            Op::RenameBranch { from, to, .. } => v(&["branch", "--move", from, to]),
             Op::RemoveWorktree => v(&["worktree", "remove", "."]),
             Op::PruneWorktree { path } => {
                 vec![
@@ -456,6 +472,16 @@ impl Op {
             Op::Abort { what } => format!("abort {}", what.label()),
             Op::DeleteBranch { branch, .. } => format!("delete branch {branch}"),
             Op::PruneWorktrees => "prune stale worktree records".into(),
+            Op::DeleteRemoteRefs { refs } => {
+                let short: Vec<&str> = refs
+                    .iter()
+                    .map(|r| r.strip_prefix("refs/remotes/").unwrap_or(r))
+                    .collect();
+                format!("prune {}", short.join(", "))
+            }
+            Op::RenameBranch { from, to, upstream } => {
+                format!("rename {from} to {to}, tracking {upstream}")
+            }
             Op::RemoveWorktree => "remove this worktree".into(),
             Op::PruneWorktree { path } => format!(
                 "prune the record of {}",
@@ -867,6 +893,7 @@ pub fn run(dir: &Path, op: &Op) -> OpOutcome {
         _ => dir.to_path_buf(),
     };
     match op {
+        Op::Fetch => return fetch(&cwd, started),
         Op::Pull => return pull(&cwd, started),
         Op::Switch { .. } | Op::SwitchTrack { .. } => return switch(&cwd, op, started),
         Op::SpinOff { name, stay } => return spin_off(&cwd, name, *stay, started),
@@ -901,6 +928,26 @@ pub fn run(dir: &Path, op: &Op) -> OpOutcome {
                 },
                 duration: started.elapsed(),
             };
+        }
+        Op::DeleteRemoteRefs { refs } => {
+            let input: String = refs.iter().map(|r| format!("delete {r}\n")).collect();
+            return git_stdin(&cwd, &op.args(), &input, None, started);
+        }
+        Op::RenameBranch { to, upstream, .. } => {
+            let moved = git(&cwd, &op.args(), started);
+            if !moved.success {
+                return moved;
+            }
+            let track = [
+                "branch".to_string(),
+                format!("--set-upstream-to={upstream}"),
+                to.clone(),
+            ];
+            let mut o = git(&cwd, &track, started);
+            if !o.success {
+                o.output = format!("renamed, but setting its upstream failed:\n{}", o.output);
+            }
+            return o;
         }
         Op::StashPop => return pop(&cwd, 0, None, true, started),
         Op::StashPopAt { index, id } => return pop(&cwd, *index, Some(id), true, started),
@@ -1221,6 +1268,28 @@ fn in_progress(dir: &Path) -> Option<InProgress> {
 /// does when it couldn't re-apply them) and leaves the conflicted files.
 /// That's undone too, back to the commit and changes from before the pull,
 /// and reported as a failure.
+/// `git fetch`, following the remote's HEAD: see [`following`].
+fn fetch(cwd: &Path, started: Instant) -> OpOutcome {
+    following(cwd, &Op::Fetch, started)
+}
+
+/// `op` (a fetch or pull) run so that the clone's idea of each remote's
+/// default branch follows the remote's (unless your config says how to
+/// treat it), with a dry run of pruning beside it: see [`remotes`].
+///
+/// [`remotes`]: crate::remotes
+fn following(cwd: &Path, op: &Op, started: Instant) -> OpOutcome {
+    let Some(plan) = crate::remotes::plan(cwd) else {
+        return git(cwd, &op.args(), started);
+    };
+    let mut args: Vec<String> = vec![];
+    for c in &plan.config {
+        args.extend(["-c".to_string(), c.clone()]);
+    }
+    args.extend(op.args());
+    crate::remotes::fetching(cwd, &plan, || git(cwd, &args, started))
+}
+
 fn pull(cwd: &Path, started: Instant) -> OpOutcome {
     if let Some(p) = in_progress(cwd) {
         return OpOutcome {
@@ -1236,7 +1305,7 @@ fn pull(cwd: &Path, started: Instant) -> OpOutcome {
     };
     let (head_before, stash_before) = (rev("HEAD"), rev("refs/stash"));
     let subs_before = submodule_heads(cwd);
-    let mut o = git(cwd, &Op::Pull.args(), started);
+    let mut o = following(cwd, &Op::Pull, started);
     if o.success {
         if let Some(head) = head_before
             && rev("refs/stash") != stash_before

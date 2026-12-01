@@ -26,6 +26,7 @@ fn icons(set: &Icons) -> Vec<(&'static str, &str)> {
         ("off_default", &*set.off_default),
         ("finished_worktree", &*set.finished_worktree),
         ("stale_worktrees", &*set.stale_worktrees),
+        ("stale_remote_refs", &*set.stale_remote_refs),
         ("error", &*set.error),
         ("pull", &*set.pull),
         ("worktree", &*set.worktree),

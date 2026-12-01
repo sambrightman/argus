@@ -56,6 +56,15 @@ pub enum FixKind {
     PushBranches,
     /// Leave a fully pushed / merged branch for the default branch.
     SwitchDefault,
+    /// After the remote's default branch moved (`master` to `main`), give
+    /// the old one's local branch the new name and upstream, when there's
+    /// no local branch of that name (only when chosen: switching to the
+    /// new one is the usual way).
+    RenameToDefault,
+    /// Delete the remote-tracking branches the remote no longer has, as
+    /// `git remote prune` would (never automatic: confirmed first, as
+    /// commits only they hold go with them).
+    PruneRemoteRefs,
     /// Switch a detached HEAD to the branch at the same commit.
     Reattach,
     /// Pull the current branch (your pull settings apply).
@@ -84,7 +93,7 @@ pub enum FixKind {
 impl FixKind {
     /// Default priority: clean up uncommitted work, share commits, leave
     /// the branch, then catch up (on the branch you end up on).
-    pub const ALL: [FixKind; 18] = [
+    pub const ALL: [FixKind; 20] = [
         FixKind::Abort,
         FixKind::Stash,
         FixKind::Commit,
@@ -96,9 +105,11 @@ impl FixKind {
         FixKind::AddRemote,
         FixKind::PushBranches,
         FixKind::SwitchDefault,
+        FixKind::RenameToDefault,
         FixKind::Reattach,
         FixKind::Pull,
         FixKind::FastForward,
+        FixKind::PruneRemoteRefs,
         FixKind::DeleteBranches,
         FixKind::PruneWorktrees,
         FixKind::RemoveWorktree,
@@ -117,7 +128,10 @@ impl FixKind {
     pub fn needs_confirmation(self) -> bool {
         matches!(
             self,
-            FixKind::Abort | FixKind::DeleteBranches | FixKind::RemoveWorktree
+            FixKind::Abort
+                | FixKind::DeleteBranches
+                | FixKind::RemoveWorktree
+                | FixKind::PruneRemoteRefs
         )
     }
 
@@ -147,6 +161,8 @@ impl FixKind {
             FixKind::SubmoduleUpdate => "submodule-update",
             FixKind::PruneWorktrees => "prune-worktrees",
             FixKind::RemoveWorktree => "remove-worktree",
+            FixKind::RenameToDefault => "rename-to-default",
+            FixKind::PruneRemoteRefs => "prune-remote-refs",
         }
     }
 }
@@ -219,6 +235,22 @@ pub fn plan(s: &RepoStatus, stash: &StashConfig) -> Vec<Fix> {
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
+        });
+    }
+    // (the refs are shared by the worktrees: the main checkout has it)
+    if !s.stale_remote_refs.is_empty() && !s.linked_worktree {
+        let short: Vec<String> = s
+            .stale_remote_refs
+            .iter()
+            .map(|r| r.strip_prefix("refs/remotes/").unwrap_or(r).to_string())
+            .collect();
+        v.push(Fix {
+            blocked: None,
+            kind: FixKind::PruneRemoteRefs,
+            op: Op::DeleteRemoteRefs {
+                refs: s.stale_remote_refs.clone(),
+            },
+            reason: format!("the remote no longer has {}", list(&short, 3)),
         });
     }
     if s.bare {
@@ -466,6 +498,31 @@ pub fn plan(s: &RepoStatus, stash: &StashConfig) -> Vec<Fix> {
                 reason: format!("{} is {} behind {}", b.name, t.behind, t.name),
             });
         }
+    }
+
+    if let Some(m) = &s.default_moved
+        && !s.linked_worktree
+        && !s.branches.iter().any(|b| b.name == m.to)
+        && let Some(b) = s.branches.iter().find(|b| {
+            b.name == m.from
+                && b.upstream
+                    .as_ref()
+                    .is_some_and(|t| t.name == format!("{}/{}", m.remote, m.from))
+        })
+    {
+        v.push(Fix {
+            blocked: None,
+            kind: FixKind::RenameToDefault,
+            op: Op::RenameBranch {
+                from: b.name.clone(),
+                to: m.to.clone(),
+                upstream: format!("{}/{}", m.remote, m.to),
+            },
+            reason: format!(
+                "{}'s default branch moved from {} to {}",
+                m.remote, m.from, m.to
+            ),
+        });
     }
 
     if let Some(default) = &s.default_branch {
@@ -851,6 +908,20 @@ pub fn simulate(s: &RepoStatus, f: &Fix) -> RepoStatus {
         }
         Op::DeleteBranch { branch, .. } => s.branches.retain(|b| &b.name != branch),
         Op::PruneWorktrees => s.stale_worktrees.clear(),
+        Op::DeleteRemoteRefs { refs } => s.stale_remote_refs.retain(|r| !refs.contains(r)),
+        Op::RenameBranch { from, to, upstream } => {
+            for b in s.branches.iter_mut().filter(|b| b.name == *from) {
+                b.name = to.clone();
+                if let Some(t) = &mut b.upstream {
+                    t.name = upstream.clone();
+                    t.gone = false;
+                }
+            }
+            if s.head == Head::Branch(from.clone()) {
+                s.head = Head::Branch(to.clone());
+            }
+            s.default_moved = None;
+        }
         Op::PruneWorktree { path } => s.stale_worktrees.retain(|p| p != path),
         Op::StashPop => {
             s.stashes.remove(0);

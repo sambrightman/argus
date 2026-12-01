@@ -32,11 +32,14 @@ pub enum Issue {
     /// A linked worktree whose branch is merged, upstream gone, nothing
     /// uncommitted: done with.
     FinishedWorktree,
+    /// Remote-tracking branches the remote no longer has (as argus's last
+    /// fetch found): `git remote prune` would delete them.
+    StaleRemoteRefs(usize),
 }
 
 impl Issue {
     /// Every kind, counts left at 0.
-    pub const ALL: [Issue; 15] = [
+    pub const ALL: [Issue; 16] = [
         Issue::Conflicts(0),
         Issue::InProgress,
         Issue::Dirty(0),
@@ -52,6 +55,7 @@ impl Issue {
         Issue::NoRemote,
         Issue::StaleWorktrees(0),
         Issue::FinishedWorktree,
+        Issue::StaleRemoteRefs(0),
     ];
 
     /// The kind's name, without its count (snoozes are kept by it).
@@ -72,6 +76,7 @@ impl Issue {
             Issue::NoRemote => "no_remote",
             Issue::StaleWorktrees(_) => "stale_worktrees",
             Issue::FinishedWorktree => "finished_worktree",
+            Issue::StaleRemoteRefs(_) => "stale_remote_refs",
         }
     }
 
@@ -94,6 +99,7 @@ impl Issue {
             Issue::Detached => 25,
             Issue::NonDefaultBranch | Issue::FinishedWorktree => 20,
             Issue::StaleWorktrees(_) => 15,
+            Issue::StaleRemoteRefs(_) => 12,
             Issue::Stashes(_) => 10,
             Issue::NoRemote => 8,
             Issue::Behind(_) => 5,
@@ -161,6 +167,10 @@ pub fn issues(s: &RepoStatus) -> Vec<Issue> {
     }
     if !s.stale_worktrees.is_empty() {
         v.push(Issue::StaleWorktrees(s.stale_worktrees.len()));
+    }
+    // (shared by the worktrees, as branches are: the main checkout says it)
+    if !s.stale_remote_refs.is_empty() && !s.linked_worktree {
+        v.push(Issue::StaleRemoteRefs(s.stale_remote_refs.len()));
     }
     if s.remote.is_none() && !s.bare {
         v.push(Issue::NoRemote);

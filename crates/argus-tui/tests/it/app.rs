@@ -8697,6 +8697,67 @@ fn removing_a_finished_worktree_asks_first() {
     );
 }
 
+/// `x o` on a repo whose remote no longer has some branches asks first;
+/// no leaves them, yes prunes just those.
+#[test]
+fn pruning_remote_branches_asks_first() {
+    use argus_core::fix::FixKind;
+    let (sb, mut app) = setup_with("", |sb| {
+        // the remote's default renamed, then fetched by argus
+        git(
+            &sb.path("forge/acme/clean.git"),
+            &["branch", "-m", "main", "trunk"],
+        );
+        let o = argus_core::ops::run(&sb.path("dev/clean"), &Op::Fetch);
+        assert!(o.success, "{}", o.output);
+    });
+    let r = sb.path("dev/clean");
+    app.cursor = repo_row(&app, &r);
+    assert!(
+        app.act(Action::ApplyFix(FixKind::PruneRemoteRefs))
+            .is_empty()
+    );
+    assert!(
+        matches!(&app.mode, Mode::Confirm { question, .. }
+            if question.contains("prune origin/main") && question.contains("commits only they hold")),
+        "{:?}",
+        app.message
+    );
+    assert!(app.on_key(key('n')).is_empty());
+    let has = |r: &std::path::Path| {
+        git(
+            r,
+            &[
+                "for-each-ref",
+                "--format=%(refname)",
+                "refs/remotes/origin/main",
+            ],
+        )
+        .trim()
+        .to_string()
+    };
+    assert_eq!(has(&r), "refs/remotes/origin/main");
+    app.act(Action::ApplyFix(FixKind::PruneRemoteRefs));
+    let (path, op) = match app.on_key(key('y')).as_slice() {
+        [Effect::Jobs(j)] => (j[0].path.clone(), j[0].op.clone()),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        (&path, &op),
+        (
+            &r,
+            &Op::DeleteRemoteRefs {
+                refs: vec!["refs/remotes/origin/main".into()]
+            }
+        )
+    );
+    assert!(finish(&mut app, path, op));
+    assert_eq!(has(&r), "");
+    // the other repos' are untouched
+    let other = sb.path("dev/dirty");
+    assert_eq!(has(&other), "refs/remotes/origin/main");
+}
+
 fn issue_row(app: &App, name: &str) -> usize {
     app.rows
         .iter()

@@ -36,6 +36,8 @@ pub struct Icons {
     pub finished_worktree: Cow<'static, str>,
     /// Worktree records whose folder is gone.
     pub stale_worktrees: Cow<'static, str>,
+    /// Remote-tracking branches the remote no longer has.
+    pub stale_remote_refs: Cow<'static, str>,
     pub error: Cow<'static, str>,
     pub pull: Cow<'static, str>,
     pub worktree: Cow<'static, str>,
@@ -117,6 +119,7 @@ icon_names!(
     off_default,
     finished_worktree,
     stale_worktrees,
+    stale_remote_refs,
     error,
     pull,
     worktree,
@@ -191,6 +194,7 @@ pub const UNICODE: Icons = Icons {
     off_default: s("◊"),
     finished_worktree: s("├="),
     stale_worktrees: s("├×"),
+    stale_remote_refs: s("»×"),
     error: s("!!"),
     pull: s("~"),
     worktree: s("├"),
@@ -234,6 +238,7 @@ pub const NERD: Icons = Icons {
     off_default: s("\u{ea68} "),       // cod-source_control
     finished_worktree: s("\u{eba4} "), // cod-pass
     stale_worktrees: s("\u{ea81} "),   // cod-trash
+    stale_remote_refs: s("\u{eb3b} "), // cod-remove
     error: s("\u{ea87} "),             // cod-error
     pull: s("\u{ea77} "),              // cod-sync
     worktree: s("├"),
@@ -286,6 +291,7 @@ pub const ASCII: Icons = Icons {
     off_default: s("-d"),
     finished_worktree: s("wt+"),
     stale_worktrees: s("wt-"),
+    stale_remote_refs: s("rb-"),
     error: s("ERR"),
     pull: s("~"),
     worktree: s("|"),

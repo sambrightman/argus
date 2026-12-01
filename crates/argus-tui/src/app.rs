@@ -1870,6 +1870,7 @@ impl App {
                     FixKind::AddRemote => self.act(AddRemote),
                     FixKind::DeleteBranches => self.act(DeleteMergedBranches),
                     FixKind::RemoveWorktree => self.remove_worktrees(),
+                    FixKind::PruneRemoteRefs => self.prune_remote_refs(),
                     k => self.fix_ops(k),
                 };
             }
@@ -3796,6 +3797,31 @@ impl App {
             _ => format!(
                 "Remove {} finished worktrees? Their folders are deleted, ignored files in \
                  them too; the branches stay.",
+                ops.len()
+            ),
+        } + &p.note();
+        self.mode = Mode::Confirm {
+            question,
+            then: Confirmed::Ops(ops),
+        };
+        vec![]
+    }
+
+    /// Asks before pruning the remote branches the remote no longer has:
+    /// commits only they hold go with them.
+    fn prune_remote_refs(&mut self) -> Vec<Effect> {
+        let p = self.planned(FixKind::PruneRemoteRefs);
+        let ops = p.ops.clone();
+        let question = match ops.as_slice() {
+            [] => return self.not_applicable("no remote branches to prune"),
+            [(path, op)] => format!(
+                "In {}, {}? The remote no longer has them; commits only they hold go too.",
+                self.name_of(path),
+                op.label()
+            ),
+            _ => format!(
+                "Prune the remote branches the remote no longer has, in {} repos? \
+                 Commits only they hold go too.",
                 ops.len()
             ),
         } + &p.note();

@@ -376,6 +376,15 @@ pub struct RepoStatus {
     /// Whether `git pull` could integrate the upstream; only computed when
     /// the current branch has diverged from it (ahead *and* behind).
     pub integration: Option<Integration>,
+    /// Remote-tracking refs (full names) whose branch the remote no longer
+    /// had when argus last fetched, and that are still here: `git remote
+    /// prune` would delete them. See [`crate::remotes`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stale_remote_refs: Vec<String>,
+    /// The remote's default branch as an argus fetch saw it move, while
+    /// it's still the default here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_moved: Option<crate::remotes::Moved>,
     /// `diff.context` as configured: the lines of context around each
     /// change in its diffs (none when unset or not a count, for git's 3).
     #[serde(skip)]
@@ -950,6 +959,9 @@ pub fn status_of(repo: &gix::Repository, opts: StatusOptions) -> Result<RepoStat
     let refs = crate::trace::part("refs", || Refs::read(repo))?;
     let (remote, remote_url) = remote_and_url(repo);
     let default_branch = default_branch(repo, &refs, remote.as_deref());
+    let (stale_remote_refs, default_moved) = crate::trace::part("remotes record", || {
+        remotes_record(repo, &refs, default_branch.as_deref())
+    });
     let default_tip = default_branch
         .as_deref()
         .and_then(|d| default_tip(&refs, remote.as_deref(), d));
@@ -1073,6 +1085,8 @@ pub fn status_of(repo: &gix::Repository, opts: StatusOptions) -> Result<RepoStat
             && repo.git_dir().join("locked").symlink_metadata().is_ok(),
         submodule: repo.kind() == gix::repository::Kind::Submodule,
         diff_context: diff_context(repo),
+        stale_remote_refs,
+        default_moved,
         integration,
     })
 }
@@ -1150,6 +1164,26 @@ fn pull_by(repo: &gix::Repository, branch: &str) -> Result<PullBy, String> {
         None if ff.is_some() => Ok(PullBy::Merge),
         None => Err("git pull would refuse: set pull.rebase (or pull.ff) to choose".into()),
     }
+}
+
+/// What argus's fetches recorded about the remotes (see
+/// [`crate::remotes`]), as far as it still holds: the refs still here, the
+/// move while the default is still where it moved to.
+fn remotes_record(
+    repo: &gix::Repository,
+    refs: &Refs,
+    default: Option<&str>,
+) -> (Vec<String>, Option<crate::remotes::Moved>) {
+    let record = crate::remotes::read(repo.common_dir());
+    let mut stale: Vec<String> = record
+        .stale
+        .into_iter()
+        .filter(|r| refs.exists(r))
+        .collect();
+    stale.sort();
+    stale.dedup();
+    let moved = (record.moved.into_iter()).find(|m| Some(m.to.as_str()) == default);
+    (stale, moved)
 }
 
 /// `diff.context` as configured, when it's a count of lines.

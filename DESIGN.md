@@ -443,6 +443,16 @@ Two findings:
     see as merged. Confirmed first. An absorbed branch (below) needs
     `-D`, as git can't see it's merged; the op carries the commit status
     saw (`force_at`) and refuses if the branch has moved.
+  * `prune-remote-refs`: remote-tracking refs whose branch the remote no
+    longer had at argus's last fetch (`remotes::RECORD`, below) and that
+    are still here → `git update-ref --stdin` deleting just those.
+    Confirmed first: commits only they hold go with them. The main
+    checkout reports them (they're shared, as branches are).
+  * `rename-to-default`: after an argus fetch saw the remote's HEAD move
+    (`master` → `main`), the old default's branch, still tracking
+    `origin/master`, with no local `main` → `git branch --move` and
+    `--set-upstream-to=origin/main`. Not destructive, but only when
+    chosen (not in the default `[fix] auto`): switching is the usual way.
   * `prune-worktrees`: records of linked worktrees whose folder was
     deleted by hand (gix's `is_prunable`: folder gone, not locked) →
     `git worktree prune`. Their branches count as checked out there until
@@ -1112,6 +1122,27 @@ rendering is snapshot-tested via `TestBackend`.
   past the last meaning "the newest, following"; as the oldest 500
   messages are dropped at the cap, it and what's unfolded move with
   them.
+- **A fetch keeps the default branch the remote's; what it no longer has
+  is asked beside it** (`remotes`). A clone's idea of the default branch
+  (`refs/remotes/<remote>/HEAD`) is set at clone and a plain fetch leaves
+  it, so a default renamed on the forge would go on being judged by the
+  old name. argus's fetches and pulls pass `-c
+  remote.<name>.followRemoteHEAD=always` (git 2.48+; older ignore it) for
+  each remote you haven't set it for, unless `fetch.followRemoteHEAD` is
+  set: the idea of the default changes on its own, local branches never.
+  Which branches the remote no longer has, a fetch doesn't say (unless it
+  prunes, which is your config's to decide): `git remote prune --dry-run
+  <remote>` (only refs, no objects) runs on a thread beside the fetch, for
+  the remote `git fetch` fetches, skipped when `fetch.prune` or
+  `remote.<name>.prune` is on. Both go in `<common git dir>/argus/remotes`
+  (`stale <ref>`, `moved <remote> <from> <to>` lines; removed when empty):
+  status reads it as part of the scan, so the CLI and TUI see the same,
+  across restarts, and only shows what still holds (refs still there; a
+  move while the default is still where it moved to). The next fetch that
+  asks replaces a remote's `stale` lines; a `moved` line stays until
+  another move. Written only by argus's own fetches: one by hand neither
+  asks nor records (a fetch with your `followRemoteHEAD` moving the HEAD
+  isn't seen as a move, so no `rename-to-default` then).
 
 ## 8a. Build and test setup
 

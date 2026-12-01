@@ -11,6 +11,8 @@ Releasing).
 
 ### New
 
+- A fetch or pull by argus keeps the clone's idea of each remote's default branch the remote's (`followRemoteHEAD`, unless you've set it), so a default renamed on GitHub (`master` to `main`) is followed: off the old one, `switch-default` offers the new. Local branches never move on a fetch; `rename-to-default` (`x n`, only when chosen) renames the old default's branch to the new name and upstream.
+- Beside each fetch, argus asks the remote which of its branches it no longer has (`git remote prune --dry-run`, unless your config prunes anyway): they show as an issue, and `prune-remote-refs` (`x o`, asked first) prunes just those.
 - The TUI lists repos in the order you choose (`v o`, saved as `[ui] sort`): by severity, as before, or by the repo folder's own name, the full path, `owner/name`, or the repo's own name (which may differ from its folder's). The header says which, unless it's by severity; which repos are listed is still the attention filter's (`a`).
 - In the TUI's messages (`v m`), `S` goes through the views the other way from `s`.
 - In the TUI, `+` and `-` show more or fewer lines of context around each change in the diffs (in the details and under a commit's files), and `0` goes back to the repo's `diff.context` (git's 3 if unset), which its diffs start with; each repo has its own, changed only with the cursor in it, as magit's are by buffer, for the session; with none, as in magit, hunks and lines aren't staged, discarded, edited or stashed (whole files still are). Marked lines and a region stay on their lines, however the hunks change around them.
