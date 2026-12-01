@@ -4,8 +4,8 @@ use std::process::Command;
 use std::sync::OnceLock;
 
 use argus_core::forge::{
-    Checks, DefaultChange, Forge, ForgeError, ParentInfo, Protocol, PullRequest, PullState,
-    RemoteRepo, RepoInfo, Review, Whereabouts,
+    Checks, DefaultChange, Forge, ForgeError, OpenPull, ParentInfo, Protocol, PullRequest,
+    PullState, RemoteRepo, RepoInfo, Review, Whereabouts,
 };
 use argus_core::identity::RepoId;
 use serde::Deserialize;
@@ -388,6 +388,97 @@ impl Forge for GitHub {
                 }
                 make_default(branch)
             }
+        }
+    }
+
+    fn open_pulls_into(&self, id: &RepoId, base: &str) -> Result<Vec<OpenPull>, ForgeError> {
+        let url = format!(
+            "{}/repos/{}/{}/pulls?state=open&base={}&per_page=100",
+            self.api,
+            segment(&id.owner),
+            segment(&id.name),
+            segment(base)
+        );
+        let r = self
+            .http
+            .get(&url, self.token())
+            .map_err(ForgeError::Other)?;
+        match r.status {
+            200 => {}
+            401 | 403 => return Err(ForgeError::Auth(api_message(&r.body, r.status))),
+            404 => return Err(ForgeError::NotFound(format!("{}/{}", id.owner, id.name))),
+            s => return Err(ForgeError::Other(api_message(&r.body, s))),
+        }
+        #[derive(Deserialize)]
+        struct Pull {
+            number: u64,
+            title: String,
+            html_url: String,
+            #[serde(default)]
+            draft: bool,
+            user: ApiOwner,
+            head: Head,
+        }
+        #[derive(Deserialize)]
+        struct Head {
+            #[serde(rename = "ref")]
+            branch: String,
+            repo: Option<HeadRepo>,
+        }
+        #[derive(Deserialize)]
+        struct HeadRepo {
+            owner: ApiOwner,
+        }
+        let pulls: Vec<Pull> = serde_json::from_str(&r.body)
+            .map_err(|e| ForgeError::Other(format!("decoding {url}: {e}")))?;
+        Ok(pulls
+            .into_iter()
+            .map(|p| {
+                // from the repo's own owner: the branch; a fork's: owner:branch
+                let from = p.head.repo.map(|r| r.owner.login);
+                let head = match from {
+                    Some(o) if !o.eq_ignore_ascii_case(&id.owner) => {
+                        format!("{o}:{}", p.head.branch)
+                    }
+                    _ => p.head.branch,
+                };
+                OpenPull {
+                    number: p.number,
+                    title: p.title,
+                    head,
+                    author: p.user.login,
+                    draft: p.draft,
+                    url: p.html_url,
+                }
+            })
+            .collect())
+    }
+
+    fn retarget_pull(&self, id: &RepoId, number: u64, base: &str) -> Result<(), ForgeError> {
+        let Some(token) = self.token() else {
+            return Err(ForgeError::Auth(
+                "moving a pull request needs a token: log in with gh (o l, or argus forge login), or set GH_TOKEN".into(),
+            ));
+        };
+        let url = format!(
+            "{}/repos/{}/{}/pulls/{number}",
+            self.api,
+            segment(&id.owner),
+            segment(&id.name)
+        );
+        let body = serde_json::json!({ "base": base }).to_string();
+        let r = self
+            .http
+            .patch(&url, Some(token), &body)
+            .map_err(ForgeError::Other)?;
+        match r.status {
+            200 => Ok(()),
+            401 | 403 => Err(ForgeError::Auth(api_message(&r.body, r.status))),
+            404 => Err(ForgeError::NotFound(format!(
+                "#{number} in {}/{}",
+                id.owner, id.name
+            ))),
+            s => Err(ForgeError::Other(api_message(&r.body, s))),
         }
     }
 
@@ -988,6 +1079,67 @@ mod tests {
             "{e:?}"
         );
         assert!(sent(&f).is_empty() && f.seen.lock().unwrap().is_empty());
+    }
+
+    /// The open pull requests into a branch, each saying where it's from
+    /// (a fork's as owner:branch); one moved by changing its base.
+    #[test]
+    fn pull_requests_into_a_branch_are_listed_and_moved() {
+        let id = RepoId::new("github.com", "acme", "w");
+        let list = format!("{REPO}/pulls?state=open&base=main&per_page=100");
+        let body = r#"[
+            {"number":7,"title":"Fix","html_url":"https://github.com/acme/w/pull/7","draft":false,
+             "user":{"login":"ann"},"head":{"ref":"fix","repo":{"owner":{"login":"ann"}}}},
+            {"number":9,"title":"Spike","html_url":"https://github.com/acme/w/pull/9","draft":true,
+             "user":{"login":"bob"},"head":{"ref":"spike","repo":{"owner":{"login":"Acme"}}}},
+            {"number":11,"title":"Gone","html_url":"https://github.com/acme/w/pull/11",
+             "user":{"login":"cy"},"head":{"ref":"old","repo":null}}
+        ]"#;
+        let (g, f) = writable(
+            &[(&list, 200, body)],
+            &[],
+            &[(&format!("{REPO}/pulls/7"), 200, "{}")],
+        );
+        let pulls = g.open_pulls_into(&id, "main").unwrap();
+        let lines: Vec<String> = pulls.iter().map(|p| p.line()).collect();
+        assert_eq!(
+            lines,
+            [
+                "#7 Fix (ann:fix, by ann)",
+                "#9 Spike (spike, by bob, draft)",
+                "#11 Gone (old, by cy)"
+            ]
+        );
+        assert_eq!(pulls[0].url, "https://github.com/acme/w/pull/7");
+        g.retarget_pull(&id, 7, "trunk").unwrap();
+        assert_eq!(
+            sent(&f),
+            [(
+                format!("PATCH {REPO}/pulls/7"),
+                r#"{"base":"trunk"}"#.into()
+            )]
+        );
+        // refused: said
+        let (g, _) = writable(&[(&list, 403, r#"{"message":"no"}"#)], &[], &[]);
+        assert!(matches!(
+            g.open_pulls_into(&id, "main"),
+            Err(ForgeError::Auth(_))
+        ));
+        let (g, _) = writable(
+            &[],
+            &[],
+            &[(&format!("{REPO}/pulls/7"), 422, r#"{"message":"bad base"}"#)],
+        );
+        let e = g.retarget_pull(&id, 7, "trunk").unwrap_err().to_string();
+        assert!(e.contains("bad base"), "{e}");
+        // no token: nothing sent
+        let f = std::sync::Arc::new(Fake::default());
+        let g = GitHub::with_http("github.com", Box::new(f.clone())).with_token(None);
+        assert!(matches!(
+            g.retarget_pull(&id, 7, "trunk"),
+            Err(ForgeError::Auth(_))
+        ));
+        assert!(sent(&f).is_empty());
     }
 
     #[test]

@@ -3030,7 +3030,10 @@ fn forge_default_asks_then_changes_it_on_github() {
     };
     let o = run(&["forge", "default", "feat", "acme/feature"]);
     assert!(!o.status.success());
-    assert!(requests.try_iter().next().is_none(), "nothing sent unasked");
+    assert!(
+        requests.try_iter().all(|r| r.starts_with("GET ")),
+        "nothing written unasked"
+    );
     let o = run(&[
         "forge",
         "default",
@@ -3046,7 +3049,10 @@ fn forge_default_asks_then_changes_it_on_github() {
         err.contains("acme/clean: left out: origin has no feat here"),
         "{err}"
     );
-    let asked: Vec<String> = requests.try_iter().collect();
+    let asked: Vec<String> = requests
+        .try_iter()
+        .filter(|r| !r.starts_with("GET "))
+        .collect();
     assert_eq!(asked.len(), 1, "{asked:?}");
     assert!(
         asked[0].starts_with("PATCH /repos/acme/feature "),
@@ -3086,7 +3092,10 @@ fn forge_default_create_starts_where_asked() {
             .output()
             .unwrap();
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
-        requests.try_iter().collect::<Vec<String>>()
+        requests
+            .try_iter()
+            .filter(|r| !r.starts_with("GET "))
+            .collect::<Vec<String>>()
     };
     let sent = run(&[
         "forge",
@@ -3178,7 +3187,7 @@ fn forge_default_push_pushes_your_branch_first() {
         "{err}"
     );
     assert_eq!(theirs(), before);
-    assert!(requests.try_iter().next().is_none());
+    assert!(requests.try_iter().all(|r| r.starts_with("GET ")));
     // --push --yes: pushed, then made the default
     let o = run(&[
         "forge",
@@ -3190,11 +3199,169 @@ fn forge_default_push_pushes_your_branch_first() {
     ]);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert_eq!(theirs(), mine, "pushed");
-    let sent: Vec<String> = requests.try_iter().collect();
+    let sent: Vec<String> = requests
+        .try_iter()
+        .filter(|r| !r.starts_with("GET "))
+        .collect();
     assert_eq!(sent.len(), 1, "{sent:?}");
     assert!(
         sent[0].starts_with("PATCH /repos/acme/feature ")
             && sent[0].ends_with(r#"{"default_branch":"feat"}"#),
         "{sent:?}"
+    );
+}
+
+/// The open pull requests into the old default are listed before asking
+/// (staying there, unless `--move-pulls`); with it they're moved into the
+/// new default once it's changed.
+#[test]
+fn forge_default_lists_and_moves_pull_requests_into_the_old_default() {
+    let sb = Sandbox::new();
+    three(&sb);
+    let pulls = r#"[
+        {"number":7,"title":"Fix","html_url":"https://github.com/acme/feature/pull/7","draft":false,
+         "user":{"login":"ann"},"head":{"ref":"fix","repo":{"owner":{"login":"acme"}}}},
+        {"number":9,"title":"Spike","html_url":"https://github.com/acme/feature/pull/9","draft":true,
+         "user":{"login":"bob"},"head":{"ref":"spike","repo":{"owner":{"login":"bob"}}}}
+    ]"#;
+    let (base, requests) = fake_api_routes(vec![
+        (
+            "/repos/acme/feature/pulls?state=open&base=main",
+            pulls.to_string(),
+        ),
+        ("", "{}".to_string()),
+    ]);
+    let run = |args: &[&str]| {
+        argus(&sb)
+            .env("ARGUS_GITHUB_API", &base)
+            .env("GH_TOKEN", "tok")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let o = run(&["forge", "default", "feat", "acme/feature"]);
+    assert!(!o.status.success());
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        err.contains(
+            "2 open pull request(s) into main, staying there (--move-pulls to move them):"
+        ),
+        "{err}"
+    );
+    assert!(
+        err.contains("      #7 Fix (fix, by ann)\n")
+            && err.contains("      #9 Spike (bob:spike, by bob, draft)\n"),
+        "{err}"
+    );
+    let o = run(&["forge", "default", "feat", "acme/feature", "--move-pulls"]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        err.contains("2 open pull request(s) into main, moved into feat:"),
+        "{err}"
+    );
+    // only read so far
+    let asked: Vec<String> = requests.try_iter().collect();
+    assert!(asked.iter().all(|r| r.starts_with("GET ")), "{asked:?}");
+    let o = run(&[
+        "forge",
+        "default",
+        "feat",
+        "acme/feature",
+        "--move-pulls",
+        "--yes",
+    ]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(
+        out.contains("moved #7 into feat") && out.contains("moved #9 into feat"),
+        "{out}"
+    );
+    let written: Vec<String> = requests
+        .try_iter()
+        .filter(|r| !r.starts_with("GET "))
+        .collect();
+    assert_eq!(written.len(), 3, "{written:?}");
+    assert!(
+        written[0].starts_with("PATCH /repos/acme/feature ")
+            && written[0].ends_with(r#"{"default_branch":"feat"}"#)
+    );
+    assert!(
+        written[1].starts_with("PATCH /repos/acme/feature/pulls/7 ")
+            && written[1].ends_with(r#"{"base":"feat"}"#),
+        "{written:?}"
+    );
+    assert!(
+        written[2].starts_with("PATCH /repos/acme/feature/pulls/9 "),
+        "{written:?}"
+    );
+    argus(&sb)
+        .args([
+            "forge",
+            "default",
+            "feat",
+            "acme/feature",
+            "--rename",
+            "--move-pulls",
+        ])
+        .assert()
+        .failure();
+}
+
+/// Pull requests that couldn't be listed are said to be unknown, not
+/// shown as none: in the plan, and with `--yes` (no plan) on their own;
+/// the default is still changed, and nothing is moved.
+#[test]
+fn forge_default_says_when_pull_requests_couldnt_be_listed() {
+    let sb = Sandbox::new();
+    three(&sb);
+    // every answer `{}`: the list can't be read from it
+    let (base, requests) = fake_api_routes(vec![("", "{}".to_string())]);
+    let run = |args: &[&str]| {
+        argus(&sb)
+            .env("ARGUS_GITHUB_API", &base)
+            .env("GH_TOKEN", "tok")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let o = run(&["forge", "default", "feat", "acme/feature"]);
+    assert!(!o.status.success());
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        err.contains("make feat the default branch\n    couldn't check for open pull requests into main: decoding "),
+        "{err}"
+    );
+    let o = run(&["forge", "default", "feat", "acme/feature", "--move-pulls"]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        err.contains(
+            "    couldn't check for open pull requests into main, so none will be moved: "
+        ),
+        "{err}"
+    );
+    let o = run(&[
+        "forge",
+        "default",
+        "feat",
+        "acme/feature",
+        "--move-pulls",
+        "--yes",
+    ]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        err.contains(
+            "acme/feature: couldn't check for open pull requests into main, so none will be moved: "
+        ),
+        "{err}"
+    );
+    let written: Vec<String> = requests
+        .try_iter()
+        .filter(|r| !r.starts_with("GET "))
+        .collect();
+    assert_eq!(written.len(), 1, "{written:?}");
+    assert!(
+        written[0].starts_with("PATCH /repos/acme/feature "),
+        "{written:?}"
     );
 }

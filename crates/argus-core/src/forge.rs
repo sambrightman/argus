@@ -328,6 +328,29 @@ impl DefaultChange {
     }
 }
 
+/// An open pull request into a branch, as listed to move it elsewhere.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenPull {
+    pub number: u64,
+    pub title: String,
+    /// Where its changes are: `branch`, or `owner:branch` from a fork.
+    pub head: String,
+    pub author: String,
+    pub draft: bool,
+    pub url: String,
+}
+
+impl OpenPull {
+    /// `#12 Fix it (feat, by ann, draft)`.
+    pub fn line(&self) -> String {
+        let draft = if self.draft { ", draft" } else { "" };
+        format!(
+            "#{} {} ({}, by {}{draft})",
+            self.number, self.title, self.head, self.author
+        )
+    }
+}
+
 pub trait Forge: Send + Sync {
     /// e.g. `github`
     fn kind(&self) -> &str;
@@ -359,6 +382,17 @@ pub trait Forge: Send + Sync {
     fn change_default(&self, _id: &RepoId, _change: &DefaultChange) -> Result<(), ForgeError> {
         Err(ForgeError::Other(format!(
             "{} can't change a default branch",
+            self.kind()
+        )))
+    }
+    /// The open pull requests into `base` (the first hundred).
+    fn open_pulls_into(&self, _id: &RepoId, _base: &str) -> Result<Vec<OpenPull>, ForgeError> {
+        Ok(vec![])
+    }
+    /// Make the pull request `number` go into `base` instead.
+    fn retarget_pull(&self, _id: &RepoId, _number: u64, _base: &str) -> Result<(), ForgeError> {
+        Err(ForgeError::Other(format!(
+            "{} can't move a pull request",
             self.kind()
         )))
     }

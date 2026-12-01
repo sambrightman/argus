@@ -372,6 +372,11 @@ enum ForgeCmd {
         /// behind), so the default has your commits.
         #[arg(long, conflicts_with_all = ["rename", "create"])]
         push: bool,
+        /// Move the open pull requests into the old default into the new
+        /// one (GitHub doesn't, unless it's renamed). Without it, they're
+        /// listed before asking.
+        #[arg(long, conflicts_with = "rename")]
+        move_pulls: bool,
     },
     /// Log in to a GitHub host with gh (`gh auth login`), for argus to use
     /// its token: gh asks how.
@@ -652,6 +657,7 @@ fn run() -> Result<()> {
                     create,
                     from,
                     push,
+                    move_pulls,
                 },
         } => {
             scan(&mut ws);
@@ -660,7 +666,7 @@ fn run() -> Result<()> {
                 (_, true) => DefaultHow::Create(from),
                 _ => DefaultHow::Use { push },
             };
-            default_cmd(&ws, &name, &patterns, how, json, cli.yes)?;
+            default_cmd(&ws, &name, &patterns, how, move_pulls, json, cli.yes)?;
         }
         Cmd::Ack { patterns } => {
             scan(&mut ws);
@@ -1140,18 +1146,47 @@ fn default_change(
     ))
 }
 
-/// `argus forge default`: the changes planned, asked about, then made on
-/// each repo's forge, each repo fetched after to follow it.
+/// Said in place of the open pull requests into `was` when they couldn't
+/// be listed: whether there are any isn't known, and none are moved.
+fn unlisted(was: &str, why: &str, move_pulls: bool) -> String {
+    let moved = match move_pulls {
+        true => ", so none will be moved",
+        false => "",
+    };
+    format!("couldn't check for open pull requests into {was}{moved}: {why}")
+}
+
+/// A change `argus forge default` plans for a repo.
+struct PlannedDefault {
+    repo: String,
+    path: PathBuf,
+    id: argus_core::identity::RepoId,
+    change: argus_core::forge::DefaultChange,
+    push: Option<argus_core::ops::Op>,
+    note: Option<String>,
+    /// The default before, and the open pull requests into it (none
+    /// looked for on a rename: GitHub moves them then), or why they
+    /// couldn't be listed.
+    was: String,
+    pulls: Result<Vec<argus_core::forge::OpenPull>, String>,
+}
+
+/// `argus forge default`: the changes planned (with the open pull requests
+/// into each old default, read now), asked about, then made on each repo's
+/// forge, each repo fetched after to follow it; with `move_pulls`, those
+/// pull requests moved into the new default.
 fn default_cmd(
     ws: &Workspace,
     name: &str,
     patterns: &[String],
     how: DefaultHow,
+    move_pulls: bool,
     json: bool,
     yes: bool,
 ) -> Result<()> {
     let p = Paint::detect();
     let ic = icons(ws);
+    let mut clients = pull::Clients::default();
     let mut planned = vec![];
     for i in ws.select(patterns, ViewFilter::default()) {
         let e = &ws.entries[i];
@@ -1161,24 +1196,78 @@ fn default_cmd(
             eprintln!("{repo}: left out: not on a GitHub host argus knows");
             continue;
         };
-        match default_change(e, name, &how) {
-            Ok((change, push, note)) => {
-                planned.push((repo, e.path.clone(), id.clone(), change, push, note))
+        let (change, push, note) = match default_change(e, name, &how) {
+            Ok(planned) => planned,
+            Err(why) => {
+                eprintln!("{repo}: left out: {why}");
+                continue;
             }
-            Err(why) => eprintln!("{repo}: left out: {why}"),
-        }
+        };
+        let was = (e.status())
+            .and_then(|s| s.default_branch.clone())
+            .unwrap_or_default();
+        let pulls = match &change {
+            argus_core::forge::DefaultChange::Rename { .. } => Ok(vec![]),
+            _ => {
+                let client = clients.get(forge_factory(), "github", &id.host);
+                client.and_then(|f| f.open_pulls_into(id, &was).map_err(|e| e.to_string()))
+            }
+        };
+        planned.push(PlannedDefault {
+            repo,
+            path: e.path.clone(),
+            id: id.clone(),
+            change,
+            push,
+            note,
+            was,
+            pulls,
+        });
     }
     if planned.is_empty() {
         bail!("nothing to change");
     }
     if !yes {
-        for (repo, _, id, change, push, note) in &planned {
-            let first = match push {
+        for d in &planned {
+            let first = match &d.push {
                 Some(op) => format!("{}, then ", op.label()),
                 None => String::new(),
             };
-            let note = note.as_ref().map(|n| format!(" ({n})")).unwrap_or_default();
-            eprintln!("  {repo}: {first}on {}, {}{note}", id.host, change.label());
+            let note = d
+                .note
+                .as_ref()
+                .map(|n| format!(" ({n})"))
+                .unwrap_or_default();
+            eprintln!(
+                "  {}: {first}on {}, {}{note}",
+                d.repo,
+                d.id.host,
+                d.change.label()
+            );
+            match &d.pulls {
+                Ok(pulls) if pulls.is_empty() => {}
+                Ok(pulls) => {
+                    let what = match move_pulls {
+                        true => format!("moved into {}", d.change.branch()),
+                        false => "staying there (--move-pulls to move them)".to_string(),
+                    };
+                    eprintln!(
+                        "    {} open pull request(s) into {}, {what}:",
+                        pulls.len(),
+                        d.was
+                    );
+                    for pr in pulls {
+                        eprintln!("      {}", pr.line());
+                    }
+                }
+                Err(e) => eprintln!("    {}", unlisted(&d.was, e, move_pulls)),
+            }
+        }
+    } else {
+        for d in &planned {
+            if let Err(e) = &d.pulls {
+                eprintln!("{}: {}", d.repo, unlisted(&d.was, e, move_pulls));
+            }
         }
     }
     confirm(
@@ -1188,10 +1277,18 @@ fn default_cmd(
         ),
         yes,
     )?;
-    let mut clients = pull::Clients::default();
     let mut records = vec![];
     let mut failed = false;
-    for (repo, path, id, change, push, _) in planned {
+    for d in planned {
+        let PlannedDefault {
+            repo,
+            path,
+            id,
+            change,
+            push,
+            pulls,
+            ..
+        } = d;
         let pushed = match &push {
             Some(op) => {
                 let o = argus_core::ops::run(&path, op);
@@ -1208,18 +1305,40 @@ fn default_cmd(
         };
         let client = clients.get(forge_factory(), "github", &id.host);
         let done = pushed.and_then(|()| {
-            client.and_then(|f| f.change_default(&id, &change).map_err(|e| e.to_string()))
+            client
+                .clone()
+                .and_then(|f| f.change_default(&id, &change).map_err(|e| e.to_string()))
         });
         // followed at once: the clone's default is the forge's again
         let fetched = done
             .is_ok()
             .then(|| argus_core::ops::run(&path, &argus_core::ops::Op::Fetch));
-        failed |= done.is_err();
+        // the pull requests into the old default, into the new
+        let moved: Vec<(u64, Result<(), String>)> = match (&done, move_pulls, &pulls) {
+            (Ok(()), true, Ok(pulls)) => pulls
+                .iter()
+                .map(|pr| {
+                    let to = change.branch();
+                    let r = client.clone().and_then(|f| {
+                        f.retarget_pull(&id, pr.number, to)
+                            .map_err(|e| e.to_string())
+                    });
+                    (pr.number, r)
+                })
+                .collect(),
+            _ => vec![],
+        };
+        failed |= done.is_err() || moved.iter().any(|(_, r)| r.is_err());
         if json {
             records.push(serde_json::json!({
                 "repo": repo, "path": path, "change": change,
                 "ok": done.is_ok(), "error": done.as_ref().err(),
                 "fetched": fetched.as_ref().map(|o| o.success),
+                "pulls": pulls.as_ref().ok(),
+                "pulls_error": pulls.as_ref().err(),
+                "moved": moved.iter().map(|(n, r)| serde_json::json!({
+                    "number": n, "ok": r.is_ok(), "error": r.as_ref().err(),
+                })).collect::<Vec<_>>(),
             }));
             continue;
         }
@@ -1238,6 +1357,19 @@ fn default_cmd(
                 p.role(Role::Error, ic.failed.trim_end()),
                 change.label()
             ),
+        }
+        for (n, r) in &moved {
+            match r {
+                Ok(()) => println!(
+                    "{repo}: {} moved #{n} into {}",
+                    p.role(Role::Ahead, ic.ok.trim_end()),
+                    change.branch()
+                ),
+                Err(e) => println!(
+                    "{repo}: {} moving #{n}: {e}",
+                    p.role(Role::Error, ic.failed.trim_end())
+                ),
+            }
         }
     }
     if json {

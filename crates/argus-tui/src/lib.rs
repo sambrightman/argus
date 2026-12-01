@@ -796,6 +796,7 @@ impl Runtime {
                 kind,
                 id,
                 change,
+                was,
             } => {
                 let forge = self.forges.get(self.opts.forge_factory, &kind, &id.host);
                 let jobs = app.ws.config.network_jobs();
@@ -808,8 +809,57 @@ impl Runtime {
                     let _ = tx.send(Msg::DefaultChanged {
                         path,
                         change,
+                        was,
                         result,
                     });
+                });
+            }
+            Effect::PullsInto {
+                path,
+                kind,
+                id,
+                base,
+                to,
+            } => {
+                let forge = self.forges.get(self.opts.forge_factory, &kind, &id.host);
+                let jobs = app.ws.config.network_jobs();
+                let pool = self.forge_pool.get_or_insert_with(|| Pool::new(jobs));
+                let (tx, pending) = (self.tx.clone(), Pending::new(&self.pending));
+                pool.run(move || {
+                    let _pending = pending;
+                    let pulls = forge
+                        .and_then(|f| f.open_pulls_into(&id, &base).map_err(|e| e.to_string()));
+                    let _ = tx.send(Msg::PullsInto {
+                        path,
+                        was: base,
+                        to,
+                        pulls,
+                    });
+                });
+            }
+            Effect::MovePulls {
+                path,
+                kind,
+                id,
+                numbers,
+                to,
+            } => {
+                let forge = self.forges.get(self.opts.forge_factory, &kind, &id.host);
+                let jobs = app.ws.config.network_jobs();
+                let pool = self.forge_pool.get_or_insert_with(|| Pool::new(jobs));
+                let (tx, pending) = (self.tx.clone(), Pending::new(&self.pending));
+                pool.run(move || {
+                    let _pending = pending;
+                    let results = numbers
+                        .into_iter()
+                        .map(|n| {
+                            let moved = forge.clone().and_then(|f| {
+                                f.retarget_pull(&id, n, &to).map_err(|e| e.to_string())
+                            });
+                            (n, moved)
+                        })
+                        .collect();
+                    let _ = tx.send(Msg::PullsMoved { path, to, results });
                 });
             }
             suspend @ Effect::Suspend { .. } => return vec![suspend],

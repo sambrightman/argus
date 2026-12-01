@@ -604,12 +604,31 @@ pub enum Effect {
         login_shell: bool,
     },
     Open(String),
-    /// Change a repo's default branch on its forge, in the background.
+    /// Change a repo's default branch on its forge, in the background;
+    /// `was` the default before.
     ChangeDefault {
         path: PathBuf,
         kind: String,
         id: argus_core::identity::RepoId,
         change: argus_core::forge::DefaultChange,
+        was: String,
+    },
+    /// Ask the forge for the open pull requests into `base`, to offer
+    /// moving them into `to`.
+    PullsInto {
+        path: PathBuf,
+        kind: String,
+        id: argus_core::identity::RepoId,
+        base: String,
+        to: String,
+    },
+    /// Move these pull requests into `to`.
+    MovePulls {
+        path: PathBuf,
+        kind: String,
+        id: argus_core::identity::RepoId,
+        numbers: Vec<u64>,
+        to: String,
     },
     /// Forget the forge clients made so far: their tokens were read once,
     /// and a login has changed them.
@@ -651,11 +670,26 @@ pub enum Msg {
     Step(argus_core::trace::Step),
     /// A full describe finished (its answer is remembered by status).
     Described(PathBuf),
-    /// What the forge said to a default branch change.
+    /// What the forge said to a default branch change (`was` the default
+    /// before).
     DefaultChanged {
         path: PathBuf,
         change: argus_core::forge::DefaultChange,
+        was: String,
         result: Result<(), String>,
+    },
+    /// The open pull requests into `was`, after the default became `to`.
+    PullsInto {
+        path: PathBuf,
+        was: String,
+        to: String,
+        pulls: Result<Vec<argus_core::forge::OpenPull>, String>,
+    },
+    /// How moving each pull request into `to` went.
+    PullsMoved {
+        path: PathBuf,
+        to: String,
+        results: Vec<(u64, Result<(), String>)>,
     },
     /// What a forge said of a repo, asked about these branches.
     Forge {
@@ -765,6 +799,8 @@ pub enum Confirmed {
     /// A change to the repo's default branch on its forge, after a push
     /// when there's one.
     DefaultBranch(PathBuf, argus_core::forge::DefaultChange, Option<Op>),
+    /// Move the pull requests numbered into the branch named.
+    MovePulls(PathBuf, Vec<u64>, String),
 }
 
 /// What the lines of an open pick list do.
@@ -3198,6 +3234,7 @@ impl App {
         &mut self,
         path: PathBuf,
         change: argus_core::forge::DefaultChange,
+        was: String,
         result: Result<(), String>,
     ) -> Vec<Effect> {
         let name = self.name_of(&path);
@@ -3212,10 +3249,66 @@ impl App {
             "{name}: {} done; fetching to follow it",
             change.label()
         ));
+        // the pull requests into the old default stay there unless it was
+        // renamed (GitHub moves them then): asked about, if there are any
+        let ask = match &change {
+            argus_core::forge::DefaultChange::Rename { .. } => None,
+            _ => (self.ws.get(&path))
+                .and_then(|e| e.id.clone())
+                .filter(|_| !was.is_empty() && was != change.branch()),
+        };
+        let pulls = ask.and_then(|id| {
+            let kind = self.ws.config.forge_kind(&id.host)?.to_string();
+            Some(Effect::PullsInto {
+                path: path.clone(),
+                kind,
+                id,
+                base: was,
+                to: change.branch().to_string(),
+            })
+        });
         let jobs = self.job(&path, Op::Fetch).into_iter().collect();
         let mut fx = self.start_jobs(jobs);
         fx.extend(self.forge_opened());
+        fx.extend(pulls);
         fx
+    }
+
+    /// The open pull requests into the old default, once the default
+    /// moved: moving them into the new one is asked, with what they are;
+    /// none, nothing's said.
+    fn pulls_into(
+        &mut self,
+        path: PathBuf,
+        was: String,
+        to: String,
+        pulls: Result<Vec<argus_core::forge::OpenPull>, String>,
+    ) {
+        let pulls = match pulls {
+            Ok(p) if p.is_empty() => return,
+            Ok(p) => p,
+            Err(e) => {
+                let name = self.name_of(&path);
+                self.error(format!(
+                    "{name}: couldn't list the open pull requests into {was}: {e}"
+                ));
+                return;
+            }
+        };
+        const SHOWN: usize = 5;
+        let mut listed: Vec<String> = pulls.iter().take(SHOWN).map(|p| p.line()).collect();
+        if pulls.len() > SHOWN {
+            listed.push(format!("and {} more", pulls.len() - SHOWN));
+        }
+        let question = format!(
+            "{} open pull request(s) in {} still go into {was}, which GitHub doesn't move when \
+             the default changes: move them into {to}? {}",
+            pulls.len(),
+            self.name_of(&path),
+            listed.join("; ")
+        );
+        let numbers = pulls.iter().map(|p| p.number).collect();
+        self.ask_when_free(question, Confirmed::MovePulls(path, numbers, to));
     }
 
     fn open_branch_pick(&mut self) -> Vec<Effect> {
@@ -4152,12 +4245,35 @@ impl App {
                 let Some(kind) = self.ws.config.forge_kind(&id.host).map(String::from) else {
                     return vec![];
                 };
+                let was = (e.status())
+                    .and_then(|s| s.default_branch.clone())
+                    .unwrap_or_default();
                 self.info(format!("asking {} to {}…", id.host, change.label()));
                 vec![Effect::ChangeDefault {
                     path,
                     kind,
                     id,
                     change,
+                    was,
+                }]
+            }
+            Confirmed::MovePulls(path, numbers, to) => {
+                let Some(id) = self.ws.get(&path).and_then(|e| e.id.clone()) else {
+                    return vec![];
+                };
+                let Some(kind) = self.ws.config.forge_kind(&id.host).map(String::from) else {
+                    return vec![];
+                };
+                self.info(format!(
+                    "moving {} pull request(s) into {to}…",
+                    numbers.len()
+                ));
+                vec![Effect::MovePulls {
+                    path,
+                    kind,
+                    id,
+                    numbers,
+                    to,
                 }]
             }
             Confirmed::Ops(ops) => {
@@ -6807,8 +6923,32 @@ impl App {
             Msg::DefaultChanged {
                 path,
                 change,
+                was,
                 result,
-            } => return self.default_changed(path, change, result),
+            } => return self.default_changed(path, change, was, result),
+            Msg::PullsInto {
+                path,
+                was,
+                to,
+                pulls,
+            } => self.pulls_into(path, was, to, pulls),
+            Msg::PullsMoved { path, to, results } => {
+                let name = self.name_of(&path);
+                let failed: Vec<String> = results
+                    .iter()
+                    .filter_map(|(n, r)| r.as_ref().err().map(|e| format!("#{n}: {e}")))
+                    .collect();
+                let moved = results.len() - failed.len();
+                if failed.is_empty() {
+                    self.info(format!("{name}: {moved} pull request(s) moved into {to}"));
+                } else {
+                    self.error(format!(
+                        "{name}: {moved} of {} pull request(s) moved into {to}; not {}",
+                        results.len(),
+                        failed.join("; ")
+                    ));
+                }
+            }
             Msg::Forge {
                 path,
                 branches,

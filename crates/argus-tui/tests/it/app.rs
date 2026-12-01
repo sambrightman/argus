@@ -8963,13 +8963,104 @@ fn the_default_branch_is_changed_on_the_forge_after_asking() {
     let fx = app.on_msg(Msg::DefaultChanged {
         path: r.clone(),
         change: use_feat.clone(),
+        was: "main".into(),
         result: Ok(()),
     });
     assert_eq!(job_ops(&fx), [Op::Fetch], "{fx:?}");
+    // and the open pull requests into main asked for, to offer moving
+    assert!(
+        fx.iter()
+            .any(|e| matches!(e, Effect::PullsInto { path, base, to, .. }
+            if *path == r && base == "main" && to == "feat")),
+        "{fx:?}"
+    );
+    app.running.clear();
+    // none: nothing asked
+    app.on_msg(Msg::PullsInto {
+        path: r.clone(),
+        was: "main".into(),
+        to: "feat".into(),
+        pulls: Ok(vec![]),
+    });
+    assert!(matches!(app.mode, Mode::Normal));
+    // some: moving them asked, saying what they are; no leaves them
+    let pull = |number: u64, draft: bool| argus_core::forge::OpenPull {
+        number,
+        title: format!("Change {number}"),
+        head: if number == 7 {
+            "fork:fix".into()
+        } else {
+            "spike".into()
+        },
+        author: "ann".into(),
+        draft,
+        url: format!("https://github.com/acme/feature/pull/{number}"),
+    };
+    let some = || Msg::PullsInto {
+        path: r.clone(),
+        was: "main".into(),
+        to: "feat".into(),
+        pulls: Ok(vec![pull(7, false), pull(9, true)]),
+    };
+    app.on_msg(some());
+    assert!(matches!(&app.mode, Mode::Confirm { question, .. }
+        if question.starts_with("2 open pull request(s) in acme/feature still go into main")
+            && question.contains("move them into feat?")
+            && question.contains("#7 Change 7 (fork:fix, by ann); #9 Change 9 (spike, by ann, draft)")));
+    assert!(app.on_key(key('n')).is_empty());
+    app.on_msg(some());
+    match app.on_key(key('y')).as_slice() {
+        [
+            Effect::MovePulls {
+                path, numbers, to, ..
+            },
+        ] => {
+            assert_eq!((path, numbers, to.as_str()), (&r, &vec![7, 9], "feat"))
+        }
+        other => panic!("{other:?}"),
+    }
+    app.on_msg(Msg::PullsMoved {
+        path: r.clone(),
+        to: "feat".into(),
+        results: vec![(7, Ok(())), (9, Err("HTTP 422: no".into()))],
+    });
+    assert_eq!(
+        app.message.as_ref().unwrap().0,
+        "acme/feature: 1 of 2 pull request(s) moved into feat; not #9: HTTP 422: no"
+    );
+    // couldn't list: said
+    app.on_msg(Msg::PullsInto {
+        path: r.clone(),
+        was: "main".into(),
+        to: "feat".into(),
+        pulls: Err("HTTP 500".into()),
+    });
+    assert!(
+        app.message
+            .as_ref()
+            .unwrap()
+            .0
+            .contains("couldn't list the open pull requests into main")
+    );
+    // a rename: GitHub moves them itself, nothing asked
+    let fx = app.on_msg(Msg::DefaultChanged {
+        path: r.clone(),
+        change: DefaultChange::Rename {
+            from: "main".into(),
+            to: "trunk".into(),
+        },
+        was: "main".into(),
+        result: Ok(()),
+    });
+    assert!(
+        !fx.iter().any(|e| matches!(e, Effect::PullsInto { .. })),
+        "{fx:?}"
+    );
     app.running.clear();
     let fx = app.on_msg(Msg::DefaultChanged {
         path: r.clone(),
         change: use_feat.clone(),
+        was: "main".into(),
         result: Err("HTTP 403: Must have admin rights".into()),
     });
     assert!(fx.is_empty());
