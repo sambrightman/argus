@@ -8819,6 +8819,116 @@ fn logging_in_with_gh_hands_over_the_terminal_then_asks_again() {
     assert!(app.message.as_ref().unwrap().0.contains("no remote"));
 }
 
+/// `b D` lists the ways to change the repo's default branch on GitHub:
+/// rename it, a new branch at its commit, or another of the remote's
+/// branches. Each is asked about first; done, the repo is fetched to
+/// follow it; refused, that's said.
+#[test]
+fn the_default_branch_is_changed_on_the_forge_after_asking() {
+    use argus_core::forge::DefaultChange;
+    let (sb, mut app) = setup_with("", |_| {});
+    let r = sb.path("dev/feature");
+    app.cursor = repo_row(&app, &r);
+    let open = |app: &mut App| -> Vec<String> {
+        assert!(app.act(Action::DefaultBranchMenu).is_empty());
+        match &app.mode {
+            Mode::Pick { labels, .. } => labels.clone(),
+            _ => panic!("no list"),
+        }
+    };
+    let labels = open(&mut app);
+    assert_eq!(labels.len(), 3, "{labels:?}");
+    assert!(labels[0].starts_with("rename main"), "{labels:?}");
+    assert!(labels[1].starts_with("a new branch at main"), "{labels:?}");
+    assert_eq!(labels[2], "make feat the default");
+    // another branch: asked, no leaves it
+    app.act(Action::PickBranch(2));
+    assert!(matches!(&app.mode, Mode::Confirm { question, .. }
+        if question.contains("make feat the default branch of acme/feature")));
+    assert!(app.on_key(key('n')).is_empty());
+    open(&mut app);
+    app.act(Action::PickBranch(2));
+    let use_ = DefaultChange::Use {
+        branch: "feat".into(),
+    };
+    match app.on_key(key('y')).as_slice() {
+        [
+            Effect::ChangeDefault {
+                path, change, id, ..
+            },
+        ] => {
+            assert_eq!((path, change), (&r, &use_));
+            assert_eq!((id.owner.as_str(), id.name.as_str()), ("acme", "feature"));
+        }
+        other => panic!("{other:?}"),
+    }
+    // done: fetched to follow it
+    let fx = app.on_msg(Msg::DefaultChanged {
+        path: r.clone(),
+        change: use_.clone(),
+        result: Ok(()),
+    });
+    assert_eq!(job_ops(&fx), [Op::Fetch], "{fx:?}");
+    app.running.clear();
+    // refused: said, nothing run
+    let fx = app.on_msg(Msg::DefaultChanged {
+        path: r.clone(),
+        change: use_,
+        result: Err("HTTP 403: Must have admin rights".into()),
+    });
+    assert!(fx.is_empty());
+    assert!(
+        app.message
+            .as_ref()
+            .unwrap()
+            .0
+            .contains("not changed: HTTP 403")
+    );
+    // renamed: the name asked, then the question, saying what moves
+    open(&mut app);
+    app.act(Action::PickBranch(0));
+    assert!(matches!(app.mode, Mode::Input { .. }));
+    for c in "trunk".chars() {
+        app.on_key(key(c));
+    }
+    app.on_key(code(KeyCode::Enter));
+    assert!(matches!(&app.mode, Mode::Confirm { question, .. }
+        if question.contains("rename the default branch main to trunk") && question.contains("pull requests")));
+    match app.on_key(key('y')).as_slice() {
+        [Effect::ChangeDefault { change, .. }] => assert_eq!(
+            change,
+            &DefaultChange::Rename {
+                from: "main".into(),
+                to: "trunk".into()
+            }
+        ),
+        other => panic!("{other:?}"),
+    }
+    // a new one, at the default's commit
+    open(&mut app);
+    app.act(Action::PickBranch(1));
+    for c in "trunk".chars() {
+        app.on_key(key(c));
+    }
+    app.on_key(code(KeyCode::Enter));
+    let at = git(&r, &["rev-parse", "origin/main"]).trim().to_string();
+    match app.on_key(key('y')).as_slice() {
+        [Effect::ChangeDefault { change, .. }] => assert_eq!(
+            change,
+            &DefaultChange::Create {
+                branch: "trunk".into(),
+                at
+            }
+        ),
+        other => panic!("{other:?}"),
+    }
+    // a repo with no remote: nothing to change
+    let (sb, mut app) = setup_with("", |sb| drop(sb.init("dev/local")));
+    app.cursor = repo_row(&app, &sb.path("dev/local"));
+    assert!(app.act(Action::DefaultBranchMenu).is_empty());
+    assert!(matches!(app.mode, Mode::Normal));
+}
+
 fn issue_row(app: &App, name: &str) -> usize {
     app.rows
         .iter()

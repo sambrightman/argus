@@ -791,6 +791,27 @@ impl Runtime {
                 }
             }
             Effect::ForgetForges => self.forges = Default::default(),
+            Effect::ChangeDefault {
+                path,
+                kind,
+                id,
+                change,
+            } => {
+                let forge = self.forges.get(self.opts.forge_factory, &kind, &id.host);
+                let jobs = app.ws.config.network_jobs();
+                let pool = self.forge_pool.get_or_insert_with(|| Pool::new(jobs));
+                let (tx, pending) = (self.tx.clone(), Pending::new(&self.pending));
+                pool.run(move || {
+                    let _pending = pending;
+                    let result = forge
+                        .and_then(|f| f.change_default(&id, &change).map_err(|e| e.to_string()));
+                    let _ = tx.send(Msg::DefaultChanged {
+                        path,
+                        change,
+                        result,
+                    });
+                });
+            }
             suspend @ Effect::Suspend { .. } => return vec![suspend],
         }
         vec![]

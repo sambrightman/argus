@@ -617,6 +617,12 @@ fn draw_status(f: &mut Frame, app: &App, v: &View, area: Rect) {
                     p.len()
                 ),
                 Prompt::RemoteUrl(_) => "URL of the remote to add as origin: ".to_string(),
+                Prompt::DefaultName(_, pick) => match pick {
+                    crate::app::DefaultPick::Rename(from) => {
+                        format!("rename the default branch {from} on the forge to: ")
+                    }
+                    _ => "the new default branch's name: ".to_string(),
+                },
                 Prompt::SnoozeDuration(k) => format!("snooze {} repo(s) for: ", k.len()),
                 Prompt::SnoozeIssue(_, i) => format!("snooze {} for: ", i.name().replace('_', " ")),
             };

@@ -276,6 +276,11 @@ impl MenuId {
                         "fast-forward stale local branches",
                         Action::FastForward,
                     ),
+                    item(
+                        'D',
+                        "change the default branch on the forge…",
+                        Action::DefaultBranchMenu,
+                    ),
                 ],
             ),
             // built when opened: see App::add_fixes

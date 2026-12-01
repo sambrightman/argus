@@ -4,8 +4,8 @@ use std::process::Command;
 use std::sync::OnceLock;
 
 use argus_core::forge::{
-    Checks, Forge, ForgeError, ParentInfo, Protocol, PullRequest, PullState, RemoteRepo, RepoInfo,
-    Review, Whereabouts,
+    Checks, DefaultChange, Forge, ForgeError, ParentInfo, Protocol, PullRequest, PullState,
+    RemoteRepo, RepoInfo, Review, Whereabouts,
 };
 use argus_core::identity::RepoId;
 use serde::Deserialize;
@@ -20,9 +20,13 @@ pub struct Response {
 /// HTTP seam so the client can be tested without the network.
 pub trait Http: Send + Sync {
     fn get(&self, url: &str, token: Option<&str>) -> Result<Response, String>;
-    /// POST a JSON body (the GraphQL API).
+    /// POST a JSON body (the GraphQL API; creating a branch, renaming one).
     fn post(&self, _url: &str, _token: Option<&str>, _body: &str) -> Result<Response, String> {
         Err("POST isn't supported here".into())
+    }
+    /// PATCH with a JSON body (a repo's settings: its default branch).
+    fn patch(&self, _url: &str, _token: Option<&str>, _body: &str) -> Result<Response, String> {
+        Err("PATCH isn't supported here".into())
     }
 }
 
@@ -50,7 +54,15 @@ impl Http for Ureq {
     }
 
     fn post(&self, url: &str, token: Option<&str>, body: &str) -> Result<Response, String> {
-        traced("POST", url, || self.send_post(url, token, body))
+        traced("POST", url, || {
+            self.send_with(self.0.post(url), token, body)
+        })
+    }
+
+    fn patch(&self, url: &str, token: Option<&str>, body: &str) -> Result<Response, String> {
+        traced("PATCH", url, || {
+            self.send_with(self.0.patch(url), token, body)
+        })
     }
 }
 
@@ -79,11 +91,16 @@ impl Ureq {
         Ok(Response { status, body, link })
     }
 
-    fn send_post(&self, url: &str, token: Option<&str>, body: &str) -> Result<Response, String> {
-        let mut req = self
-            .0
-            .post(url)
+    fn send_with(
+        &self,
+        req: ureq::RequestBuilder<ureq::typestate::WithBody>,
+        token: Option<&str>,
+        body: &str,
+    ) -> Result<Response, String> {
+        let mut req = req
             .header("Content-Type", "application/json")
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
             .header("User-Agent", concat!("argus/", env!("CARGO_PKG_VERSION")));
         if let Some(t) = token {
             req = req.header("Authorization", &format!("Bearer {t}"));
@@ -293,6 +310,85 @@ impl Forge for GitHub {
             .into_iter()
             .filter(|r| r.id.owner.eq_ignore_ascii_case(owner))
             .collect())
+    }
+
+    /// Renaming checks first that the default is the one asked about (a
+    /// clone's idea of it may be old); creating adds the branch, then
+    /// makes it the default. GitHub wants admin rights on the repo for
+    /// all of it: refused, that's said.
+    fn change_default(&self, id: &RepoId, change: &DefaultChange) -> Result<(), ForgeError> {
+        let Some(token) = self.token() else {
+            return Err(ForgeError::Auth(
+                "changing a default branch needs a token: log in with gh (o l, or argus forge login), or set GH_TOKEN".into(),
+            ));
+        };
+        let slug = format!("{}/{}", id.owner, id.name);
+        let repo = format!(
+            "{}/repos/{}/{}",
+            self.api,
+            segment(&id.owner),
+            segment(&id.name)
+        );
+        let refused = |r: &Response, what: &str| match r.status {
+            401 | 403 => ForgeError::Auth(format!(
+                "{} (it needs admin rights on {slug})",
+                api_message(&r.body, r.status)
+            )),
+            404 => ForgeError::NotFound(format!(
+                "{what} in {slug} (or the token has no admin rights there)"
+            )),
+            s => ForgeError::Other(api_message(&r.body, s)),
+        };
+        let send = |r: Result<Response, String>| r.map_err(ForgeError::Other);
+        let make_default = |branch: &str| {
+            let body = serde_json::json!({ "default_branch": branch }).to_string();
+            let r = send(self.http.patch(&repo, Some(token), &body))?;
+            match r.status {
+                200 => Ok(()),
+                _ => Err(refused(&r, &format!("branch {branch}"))),
+            }
+        };
+        match change {
+            DefaultChange::Use { branch } => make_default(branch),
+            DefaultChange::Rename { from, to } => {
+                let r = send(self.http.get(&repo, Some(token)))?;
+                if r.status != 200 {
+                    return Err(refused(&r, "the repo"));
+                }
+                #[derive(Deserialize)]
+                struct Now {
+                    default_branch: Option<String>,
+                }
+                let now: Now = serde_json::from_str(&r.body)
+                    .map_err(|e| ForgeError::Other(format!("decoding {repo}: {e}")))?;
+                let now = now.default_branch.unwrap_or_default();
+                if now != *from {
+                    return Err(ForgeError::Other(format!(
+                        "{slug}'s default branch on {} is {now}, not {from}: nothing renamed (fetch, then look again)",
+                        self.host
+                    )));
+                }
+                let url = format!("{repo}/branches/{}/rename", segment(from));
+                let body = serde_json::json!({ "new_name": to }).to_string();
+                let r = send(self.http.post(&url, Some(token), &body))?;
+                match r.status {
+                    200 | 201 => Ok(()),
+                    _ => Err(refused(&r, &format!("branch {from}"))),
+                }
+            }
+            DefaultChange::Create { branch, at } => {
+                let body = serde_json::json!({ "ref": format!("refs/heads/{branch}"), "sha": at })
+                    .to_string();
+                let r = send(
+                    self.http
+                        .post(&format!("{repo}/git/refs"), Some(token), &body),
+                )?;
+                if r.status != 201 {
+                    return Err(refused(&r, &format!("commit {at}")));
+                }
+                make_default(branch)
+            }
+        }
     }
 
     /// The repo's own page in the API: GitHub sends a renamed or moved
@@ -654,6 +750,19 @@ fn run_cli(program: &str, args: &[&str]) -> Option<String> {
     (out.status.success() && !s.is_empty()).then_some(s)
 }
 
+/// `s` as one segment of a URL's path: anything but letters, digits and
+/// `-._~` percent-encoded (a branch's `/` among them).
+fn segment(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                (b as char).to_string()
+            }
+            b => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
 fn api_message(body: &str, status: u16) -> String {
     #[derive(Deserialize)]
     struct E {
@@ -695,6 +804,9 @@ mod tests {
         /// What a POST to a URL answers, and the bodies posted.
         posts: HashMap<String, (u16, String)>,
         posted: Mutex<Vec<(String, String)>>,
+        /// What a PATCH to a URL answers; the bodies go in `posted`, the
+        /// URL after `PATCH `.
+        patches: HashMap<String, (u16, String)>,
     }
 
     impl Fake {
@@ -729,6 +841,159 @@ mod tests {
                 link: None,
             })
         }
+
+        fn patch(&self, url: &str, token: Option<&str>, body: &str) -> Result<Response, String> {
+            assert_eq!(token, Some("tok"));
+            let seen = (format!("PATCH {url}"), body.to_string());
+            self.posted.lock().unwrap().push(seen);
+            let (status, body) = self.patches.get(url).cloned().ok_or("unreachable")?;
+            Ok(Response {
+                status,
+                body,
+                link: None,
+            })
+        }
+    }
+
+    const REPO: &str = "https://api.github.com/repos/acme/w";
+
+    /// A client whose API answers `gets`, `posts` and `patches` by URL,
+    /// with what it was sent.
+    fn writable(
+        gets: &[(&str, u16, &str)],
+        posts: &[(&str, u16, &str)],
+        patches: &[(&str, u16, &str)],
+    ) -> (GitHub, std::sync::Arc<Fake>) {
+        let mut f = Fake::default();
+        for (u, st, b) in gets {
+            f = f.route(u, *st, b, None);
+        }
+        for (u, st, b) in posts {
+            f.posts.insert((*u).into(), (*st, (*b).into()));
+        }
+        for (u, st, b) in patches {
+            f.patches.insert((*u).into(), (*st, (*b).into()));
+        }
+        let f = std::sync::Arc::new(f);
+        let g = GitHub::with_http("github.com", Box::new(f.clone())).with_token(Some("tok".into()));
+        (g, f)
+    }
+
+    fn sent(f: &Fake) -> Vec<(String, String)> {
+        f.posted.lock().unwrap().clone()
+    }
+
+    #[test]
+    fn a_default_branch_is_made_one_renamed_or_created_as_asked() {
+        let id = RepoId::new("github.com", "acme", "w");
+        let use_ = DefaultChange::Use {
+            branch: "trunk".into(),
+        };
+        let (g, f) = writable(&[], &[], &[(REPO, 200, "{}")]);
+        g.change_default(&id, &use_).unwrap();
+        assert_eq!(
+            sent(&f),
+            [(
+                format!("PATCH {REPO}"),
+                r#"{"default_branch":"trunk"}"#.into()
+            )]
+        );
+        // renamed: after checking it's still the default asked about
+        let rename = DefaultChange::Rename {
+            from: "main".into(),
+            to: "trunk".into(),
+        };
+        let at = format!("{REPO}/branches/main/rename");
+        let (g, f) = writable(
+            &[(REPO, 200, r#"{"default_branch":"main"}"#)],
+            &[(&at, 201, "{}")],
+            &[],
+        );
+        g.change_default(&id, &rename).unwrap();
+        assert_eq!(sent(&f), [(at.clone(), r#"{"new_name":"trunk"}"#.into())]);
+        // inverse: it's another now, and nothing is renamed
+        let (g, f) = writable(
+            &[(REPO, 200, r#"{"default_branch":"develop"}"#)],
+            &[(&at, 201, "{}")],
+            &[],
+        );
+        let e = g.change_default(&id, &rename).unwrap_err().to_string();
+        assert!(e.contains("is develop, not main"), "{e}");
+        assert!(sent(&f).is_empty());
+        // created at a commit, then the default
+        let create = DefaultChange::Create {
+            branch: "trunk".into(),
+            at: "abc123".into(),
+        };
+        let refs = format!("{REPO}/git/refs");
+        let (g, f) = writable(&[], &[(&refs, 201, "{}")], &[(REPO, 200, "{}")]);
+        g.change_default(&id, &create).unwrap();
+        assert_eq!(
+            sent(&f),
+            [
+                (
+                    refs.clone(),
+                    r#"{"ref":"refs/heads/trunk","sha":"abc123"}"#.into()
+                ),
+                (
+                    format!("PATCH {REPO}"),
+                    r#"{"default_branch":"trunk"}"#.into()
+                ),
+            ]
+        );
+        // inverse: the branch not created (there already), not made default
+        let (g, f) = writable(
+            &[],
+            &[(&refs, 422, r#"{"message":"Reference already exists"}"#)],
+            &[(REPO, 200, "{}")],
+        );
+        let e = g.change_default(&id, &create).unwrap_err().to_string();
+        assert!(e.contains("Reference already exists"), "{e}");
+        assert_eq!(sent(&f).len(), 1);
+    }
+
+    /// Refused for want of rights, or not found: said, with what it needs;
+    /// with no token nothing is sent.
+    #[test]
+    fn a_default_branch_change_refused_says_what_it_needs() {
+        let id = RepoId::new("github.com", "acme", "w");
+        let use_ = DefaultChange::Use {
+            branch: "trunk".into(),
+        };
+        let (g, _) = writable(
+            &[],
+            &[],
+            &[(
+                REPO,
+                403,
+                r#"{"message":"Must have admin rights to Repository."}"#,
+            )],
+        );
+        let e = g.change_default(&id, &use_).unwrap_err();
+        assert!(
+            matches!(&e, ForgeError::Auth(m) if m.contains("admin rights on acme/w")),
+            "{e:?}"
+        );
+        let (g, _) = writable(&[], &[], &[(REPO, 404, r#"{"message":"Not Found"}"#)]);
+        let e = g.change_default(&id, &use_).unwrap_err();
+        assert!(
+            matches!(&e, ForgeError::NotFound(m) if m.contains("acme/w")),
+            "{e:?}"
+        );
+        let f = std::sync::Arc::new(Fake::default());
+        let g = GitHub::with_http("github.com", Box::new(f.clone())).with_token(None);
+        let e = g.change_default(&id, &use_).unwrap_err();
+        assert!(
+            matches!(&e, ForgeError::Auth(m) if m.contains("log in with gh")),
+            "{e:?}"
+        );
+        assert!(sent(&f).is_empty() && f.seen.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_branch_in_a_url_is_one_segment() {
+        assert_eq!(segment("feat/x y%"), "feat%2Fx%20y%25");
+        assert_eq!(segment("main-1.2_~"), "main-1.2_~");
     }
 
     fn graphql(url: &str, status: u16, body: &str) -> (GitHub, std::sync::Arc<Fake>) {

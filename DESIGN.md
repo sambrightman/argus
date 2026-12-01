@@ -1122,6 +1122,18 @@ rendering is snapshot-tested via `TestBackend`.
   past the last meaning "the newest, following"; as the oldest 500
   messages are dropped at the cap, it and what's unfolded move with
   them.
+- **The default branch can be changed on the forge** (`b D`, `argus
+  forge default`): the first thing argus writes to GitHub rather than
+  reads. Three ways (`forge::DefaultChange`): another branch the remote
+  has (`PATCH /repos/{o}/{r}` `default_branch`), renamed (`POST
+  …/branches/{b}/rename`, which moves open pull requests and protection;
+  first a `GET` checks the default is still the one asked about, as a
+  clone's idea of it may be old), or created at the default's commit
+  (`POST …/git/refs`, then the `PATCH`). Always asked first, never a fix:
+  it's shared by everyone's clones. GitHub wants admin rights on the repo:
+  a 403 says so, a 404 says the token may lack them. Done, the repo is
+  fetched, which follows the new default (below), so `switch-default` /
+  `rename-to-default` take over locally; local branches never move.
 - **A fetch keeps the default branch the remote's; what it no longer has
   is asked beside it** (`remotes`). A clone's idea of the default branch
   (`refs/remotes/<remote>/HEAD`) is set at clone and a plain fetch leaves

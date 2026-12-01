@@ -345,6 +345,25 @@ enum ForgeCmd {
         #[arg(long, default_value = "github")]
         forge: String,
     },
+    /// Change the default branch on the forge (GitHub) of the repos named:
+    /// to another branch the remote has, renamed (`--rename`), or a new
+    /// branch at the default's commit (`--create`). Asks first (`--yes`).
+    /// Each is fetched after, to follow it; local branches stay.
+    Default {
+        /// The branch to be the default.
+        name: String,
+        /// Repos (glob on name/key/path); at least one.
+        #[arg(required = true, add = repo_completer())]
+        patterns: Vec<String>,
+        /// Rename the default branch to NAME (GitHub moves its pull
+        /// requests and branch protection along).
+        #[arg(long, conflicts_with = "create")]
+        rename: bool,
+        /// Create NAME at the default branch's commit, then make it the
+        /// default.
+        #[arg(long)]
+        create: bool,
+    },
     /// Log in to a GitHub host with gh (`gh auth login`), for argus to use
     /// its token: gh asks how.
     Login {
@@ -465,7 +484,9 @@ fn run() -> Result<()> {
             println!("cache:  {}", paths::repos_cache().display());
             return Ok(());
         }
-        Some(Cmd::Forge { cmd }) => return forge_cmd(cmd, json),
+        Some(Cmd::Forge { cmd }) if !matches!(cmd, ForgeCmd::Default { .. }) => {
+            return forge_cmd(cmd, json);
+        }
         Some(Cmd::Completions { shell }) => {
             // The shell code asks `argus` for candidates as you type; source it
             // fresh at shell startup, so it always matches the installed argus.
@@ -612,6 +633,23 @@ fn run() -> Result<()> {
         Cmd::UnignoreIssue(a) => {
             scan(&mut ws);
             ignore_issue(&mut ws, &ctx, a.issue, &a.patterns, false, None, json)?;
+        }
+        Cmd::Forge {
+            cmd:
+                ForgeCmd::Default {
+                    name,
+                    patterns,
+                    rename,
+                    create,
+                },
+        } => {
+            scan(&mut ws);
+            let how = match (rename, create) {
+                (true, _) => DefaultHow::Rename,
+                (_, true) => DefaultHow::Create,
+                _ => DefaultHow::Use,
+            };
+            default_cmd(&ws, &name, &patterns, how, json, cli.yes)?;
         }
         Cmd::Ack { patterns } => {
             scan(&mut ws);
@@ -964,6 +1002,143 @@ fn root_cmd(ctx: &Ctx, cmd: RootCmd, json: bool) -> Result<()> {
                 println!("{}{missing}", paths::contract_tilde(r));
             }
         }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DefaultHow {
+    Use,
+    Rename,
+    Create,
+}
+
+/// The change making `name` the default of the repo `e`, as `how` says;
+/// else why it's left out.
+fn default_change(
+    e: &argus_core::workspace::Entry,
+    name: &str,
+    how: DefaultHow,
+) -> std::result::Result<argus_core::forge::DefaultChange, String> {
+    use argus_core::forge::DefaultChange;
+    let s = e.status().ok_or("no status")?;
+    let (Some(remote), Some(default)) = (&s.remote, &s.default_branch) else {
+        return Err("no default branch known here: fetch first".into());
+    };
+    if default == name {
+        return Err(format!("{name} is the default already"));
+    }
+    let branches =
+        argus_core::status::remote_branches(&e.path, remote).map_err(|e| e.to_string())?;
+    let tip = |b: &str| {
+        branches
+            .iter()
+            .find(|(n, _)| n == b)
+            .map(|(_, at)| at.clone())
+    };
+    Ok(match how {
+        DefaultHow::Use if tip(name).is_none() => {
+            return Err(format!(
+                "{remote} has no {name} here: fetch, or --create it"
+            ));
+        }
+        DefaultHow::Use => DefaultChange::Use {
+            branch: name.into(),
+        },
+        DefaultHow::Rename => DefaultChange::Rename {
+            from: default.clone(),
+            to: name.into(),
+        },
+        DefaultHow::Create => DefaultChange::Create {
+            branch: name.into(),
+            at: tip(default)
+                .ok_or_else(|| format!("{remote}/{default} isn't here: fetch first"))?,
+        },
+    })
+}
+
+/// `argus forge default`: the changes planned, asked about, then made on
+/// each repo's forge, each repo fetched after to follow it.
+fn default_cmd(
+    ws: &Workspace,
+    name: &str,
+    patterns: &[String],
+    how: DefaultHow,
+    json: bool,
+    yes: bool,
+) -> Result<()> {
+    let p = Paint::detect();
+    let ic = icons(ws);
+    let mut planned = vec![];
+    for i in ws.select(patterns, ViewFilter::default()) {
+        let e = &ws.entries[i];
+        let repo = e.display_name();
+        let kind = e.id.as_ref().and_then(|id| ws.config.forge_kind(&id.host));
+        let (Some(id), Some("github")) = (&e.id, kind) else {
+            eprintln!("{repo}: left out: not on a GitHub host argus knows");
+            continue;
+        };
+        match default_change(e, name, how) {
+            Ok(change) => planned.push((repo, e.path.clone(), id.clone(), change)),
+            Err(why) => eprintln!("{repo}: left out: {why}"),
+        }
+    }
+    if planned.is_empty() {
+        bail!("nothing to change");
+    }
+    if !yes {
+        for (repo, _, id, change) in &planned {
+            eprintln!("  {repo}: on {}, {}", id.host, change.label());
+        }
+    }
+    confirm(
+        &format!(
+            "change the default branch of the {} repo(s) above on their forge, for everyone's clones",
+            planned.len()
+        ),
+        yes,
+    )?;
+    let mut clients = pull::Clients::default();
+    let mut records = vec![];
+    let mut failed = false;
+    for (repo, path, id, change) in planned {
+        let client = clients.get(forge_factory(), "github", &id.host);
+        let done = client.and_then(|f| f.change_default(&id, &change).map_err(|e| e.to_string()));
+        // followed at once: the clone's default is the forge's again
+        let fetched = done
+            .is_ok()
+            .then(|| argus_core::ops::run(&path, &argus_core::ops::Op::Fetch));
+        failed |= done.is_err();
+        if json {
+            records.push(serde_json::json!({
+                "repo": repo, "path": path, "change": change,
+                "ok": done.is_ok(), "error": done.as_ref().err(),
+                "fetched": fetched.as_ref().map(|o| o.success),
+            }));
+            continue;
+        }
+        match &done {
+            Ok(()) => println!(
+                "{repo}: {} {}{}",
+                p.role(Role::Ahead, ic.ok.trim_end()),
+                change.label(),
+                match &fetched {
+                    Some(o) if !o.success => format!(" (fetching after failed: {})", o.output),
+                    _ => String::new(),
+                }
+            ),
+            Err(e) => println!(
+                "{repo}: {} {}: {e}",
+                p.role(Role::Error, ic.failed.trim_end()),
+                change.label()
+            ),
+        }
+    }
+    if json {
+        print_json(&records)?;
+    }
+    if failed {
+        bail!("not every change was made");
     }
     Ok(())
 }
@@ -2220,6 +2395,8 @@ fn forge_cmd(cmd: ForgeCmd, json: bool) -> Result<()> {
                 }
             }
         }
+        // (needs the repos: run from main)
+        ForgeCmd::Default { .. } => unreachable!(),
         ForgeCmd::Login { host } => {
             let env = |v: &str| std::env::var(v).ok();
             if let Some(why) = argus_core::forge::login_refused(&host, env) {

@@ -289,6 +289,45 @@ impl PullRequest {
     }
 }
 
+/// A change to a repo's default branch on its forge: never made without
+/// being asked (it's the forge's, shared by everyone's clones).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "change", rename_all = "kebab-case")]
+pub enum DefaultChange {
+    /// Make an existing branch the default.
+    Use { branch: String },
+    /// Rename the default branch, `from` being what it's taken to be now
+    /// (refused if the forge says otherwise). GitHub moves its open pull
+    /// requests and branch protection to the new name.
+    Rename { from: String, to: String },
+    /// Create `branch` at the commit `at`, then make it the default.
+    Create { branch: String, at: String },
+}
+
+impl DefaultChange {
+    /// The branch that's the default after the change.
+    pub fn branch(&self) -> &str {
+        match self {
+            DefaultChange::Use { branch } | DefaultChange::Create { branch, .. } => branch,
+            DefaultChange::Rename { to, .. } => to,
+        }
+    }
+
+    /// What it does, for a question or a message: `rename main to trunk`.
+    pub fn label(&self) -> String {
+        match self {
+            DefaultChange::Use { branch } => format!("make {branch} the default branch"),
+            DefaultChange::Rename { from, to } => {
+                format!("rename the default branch {from} to {to}")
+            }
+            DefaultChange::Create { branch, at } => format!(
+                "create {branch} at {} and make it the default branch",
+                at.chars().take(7).collect::<String>()
+            ),
+        }
+    }
+}
+
 pub trait Forge: Send + Sync {
     /// e.g. `github`
     fn kind(&self) -> &str;
@@ -314,6 +353,14 @@ pub trait Forge: Send + Sync {
         _owners: &[String],
     ) -> Result<Option<RepoInfo>, ForgeError> {
         Ok(None)
+    }
+    /// Change the repo's default branch, as asked. A kind of forge that
+    /// can't: an error saying so.
+    fn change_default(&self, _id: &RepoId, _change: &DefaultChange) -> Result<(), ForgeError> {
+        Err(ForgeError::Other(format!(
+            "{} can't change a default branch",
+            self.kind()
+        )))
     }
 }
 

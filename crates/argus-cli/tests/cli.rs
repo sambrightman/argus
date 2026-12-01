@@ -3011,3 +3011,49 @@ fn stale_indexes_are_warned_of_or_refreshed_with_write() {
         .success()
         .stderr(predicate::str::contains("stale").not());
 }
+
+/// `argus forge default` asks first (refused with no terminal, nothing
+/// sent); with `--yes` it asks GitHub to change each repo's default, and
+/// says what it left out and why.
+#[test]
+fn forge_default_asks_then_changes_it_on_github() {
+    let sb = Sandbox::new();
+    three(&sb);
+    let (base, requests) = fake_api("{}");
+    let run = |args: &[&str]| {
+        argus(&sb)
+            .env("ARGUS_GITHUB_API", &base)
+            .env("GH_TOKEN", "tok")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let o = run(&["forge", "default", "feat", "acme/feature"]);
+    assert!(!o.status.success());
+    assert!(requests.try_iter().next().is_none(), "nothing sent unasked");
+    let o = run(&["forge", "default", "feat", "acme/feature", "acme/clean", "--yes"]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.success(), "{err}");
+    // clean's remote has no feat: left out, said
+    assert!(
+        err.contains("acme/clean: left out: origin has no feat here"),
+        "{err}"
+    );
+    let asked: Vec<String> = requests.try_iter().collect();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert!(
+        asked[0].starts_with("PATCH /repos/acme/feature "),
+        "{}",
+        asked[0]
+    );
+    assert!(
+        asked[0].ends_with(r#"{"default_branch":"feat"}"#),
+        "{}",
+        asked[0]
+    );
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(
+        out.contains("acme/feature: ") && out.contains("make feat the default branch"),
+        "{out}"
+    );
+}

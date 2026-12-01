@@ -179,6 +179,8 @@ pub enum Action {
     Checkout,
     /// The `n`th branch of the branch list.
     PickBranch(usize),
+    /// Change the repo's default branch on its forge (GitHub): pick how.
+    DefaultBranchMenu,
     /// Check out the branch checked out before (`git switch -`).
     CheckoutPrevious,
     /// In the gitignore menu: add the rules to that file.
@@ -596,6 +598,13 @@ pub enum Effect {
         login_shell: bool,
     },
     Open(String),
+    /// Change a repo's default branch on its forge, in the background.
+    ChangeDefault {
+        path: PathBuf,
+        kind: String,
+        id: argus_core::identity::RepoId,
+        change: argus_core::forge::DefaultChange,
+    },
     /// Forget the forge clients made so far: their tokens were read once,
     /// and a login has changed them.
     ForgetForges,
@@ -636,6 +645,12 @@ pub enum Msg {
     Step(argus_core::trace::Step),
     /// A full describe finished (its answer is remembered by status).
     Described(PathBuf),
+    /// What the forge said to a default branch change.
+    DefaultChanged {
+        path: PathBuf,
+        change: argus_core::forge::DefaultChange,
+        result: Result<(), String>,
+    },
     /// What a forge said of a repo, asked about these branches.
     Forge {
         path: PathBuf,
@@ -689,6 +704,8 @@ pub enum Prompt {
     /// The new branch's name for a spin-off (`true`: spin-out).
     SpinOffName(Vec<PathBuf>, bool),
     RemoteUrl(PathBuf),
+    /// The name for a default branch renamed or created on the forge.
+    DefaultName(PathBuf, DefaultPick),
     SnoozeDuration(Vec<String>),
     /// How long to snooze one issue (of the repo with that key) for.
     SnoozeIssue(String, Issue),
@@ -737,6 +754,19 @@ pub enum Confirmed {
     EditAgain,
     /// Operations to run, by repo path.
     Ops(Vec<(PathBuf, Op)>),
+    /// A change to the repo's default branch on its forge.
+    DefaultBranch(PathBuf, argus_core::forge::DefaultChange),
+}
+
+/// A way to change the default branch, as listed to pick from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DefaultPick {
+    /// Make this branch of the remote's the default.
+    Use(String),
+    /// Rename the default (this one now), to a name asked.
+    Rename(String),
+    /// A new branch at this commit (the default's), named as asked.
+    Create(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -866,6 +896,8 @@ pub struct App {
     /// What each line of an open pick list (branches to check out,
     /// stashes to pop or drop) does, and where.
     picks: Option<(PathBuf, Vec<Op>)>,
+    /// What each line of an open default branch list does, and where.
+    default_picks: Option<(PathBuf, Vec<DefaultPick>)>,
     pub log: Vec<LogEntry>,
     pub show_log: bool,
     /// Everything said and done this session (see [`Happened`]), oldest
@@ -943,6 +975,7 @@ impl App {
             gitignore: None,
             pick: None,
             picks: None,
+            default_picks: None,
             log: vec![],
             show_log: false,
             history: vec![],
@@ -1489,6 +1522,7 @@ impl App {
                     _ => match editor.handle(k) {
                         Edit::Cancel => {
                             self.picks = None;
+                            self.default_picks = None;
                             self.mode = Mode::Normal;
                         }
                         Edit::Submit => {
@@ -1498,6 +1532,7 @@ impl App {
                                 return self.act(Action::PickBranch(i));
                             }
                             self.picks = None;
+                            self.default_picks = None;
                         }
                         Edit::Changed => {
                             let mut f = crate::fuzzy::Fuzzy::new(&editor.text());
@@ -1888,6 +1923,14 @@ impl App {
                 return self.open_commit_pick(Pick::Fixup { squash, instant });
             }
             Checkout => return self.open_branch_pick(),
+            DefaultBranchMenu => return self.open_default_pick(),
+            PickBranch(n) if self.default_picks.is_some() => {
+                if let Some((path, mut picks)) = self.default_picks.take()
+                    && n < picks.len()
+                {
+                    return self.default_picked(path, picks.swap_remove(n));
+                }
+            }
             PickBranch(n) => {
                 if let Some((path, mut ops)) = self.picks.take()
                     && n < ops.len()
@@ -2725,6 +2768,161 @@ impl App {
     /// The branches to check out: local ones but the current, then remote
     /// ones with no local copy (switching to one creates a local branch
     /// tracking it).
+    /// The ways to change the cursor's repo's default branch on its forge
+    /// (GitHub): rename it, a new branch at its commit, or another of the
+    /// remote's branches; each asked about before anything is sent.
+    fn open_default_pick(&mut self) -> Vec<Effect> {
+        let [i] = self.selected()[..] else {
+            self.error("change the default branch of one repo at a time");
+            return vec![];
+        };
+        let e = &self.ws.entries[i];
+        let (Some(id), Some(s)) = (e.id.as_ref(), e.status()) else {
+            return self.not_applicable("this repo has no remote on a forge");
+        };
+        if self.ws.config.forge_kind(&id.host) != Some("github") {
+            return self.not_applicable(&format!(
+                "{} isn't a GitHub host argus knows: the default branch is changed there",
+                id.host
+            ));
+        }
+        let (Some(remote), Some(default)) = (s.remote.clone(), s.default_branch.clone()) else {
+            return self.not_applicable("no default branch known here: fetch first");
+        };
+        let branches = match argus_core::status::remote_branches(&e.path, &remote) {
+            Ok(b) => b,
+            Err(err) => {
+                self.error(err.to_string());
+                return vec![];
+            }
+        };
+        let Some(at) = branches
+            .iter()
+            .find(|b| b.0 == default)
+            .map(|b| b.1.clone())
+        else {
+            return self.not_applicable(&format!("{remote}/{default} isn't here: fetch first"));
+        };
+        let mut lines = vec![
+            (
+                format!("rename {default}"),
+                format!("rename {default}… (GitHub moves its pull requests and protection)"),
+                DefaultPick::Rename(default.clone()),
+            ),
+            (
+                "new".to_string(),
+                format!("a new branch at {default}'s commit…"),
+                DefaultPick::Create(at),
+            ),
+        ];
+        lines.extend(
+            (branches.into_iter())
+                .filter(|(b, _)| *b != default)
+                .map(|(b, _)| {
+                    (
+                        b.clone(),
+                        format!("make {b} the default"),
+                        DefaultPick::Use(b),
+                    )
+                }),
+        );
+        let title = format!(
+            "Default branch on {} · {} (now {default})",
+            id.host,
+            e.display_name()
+        );
+        let path = e.path.clone();
+        let (mut names, mut labels, mut picks) = (vec![], vec![], vec![]);
+        for (n, l, p) in lines {
+            names.push(n);
+            labels.push(l);
+            picks.push(p);
+        }
+        self.default_picks = Some((path, picks));
+        self.mode = Mode::Pick {
+            title,
+            editor: LineEditor::new(""),
+            shown: (0..names.len()).collect(),
+            labels,
+            names,
+            cursor: 0,
+        };
+        vec![]
+    }
+
+    /// A way picked: a name asked for, or straight to the question.
+    fn default_picked(&mut self, path: PathBuf, pick: DefaultPick) -> Vec<Effect> {
+        match pick {
+            DefaultPick::Use(branch) => {
+                self.ask_default(path, argus_core::forge::DefaultChange::Use { branch })
+            }
+            pick => {
+                self.mode = Mode::Input {
+                    prompt: Prompt::DefaultName(path, pick),
+                    editor: LineEditor::new(""),
+                };
+                vec![]
+            }
+        }
+    }
+
+    /// Asks before changing the default branch on the forge: it's shared
+    /// by everyone's clones.
+    fn ask_default(
+        &mut self,
+        path: PathBuf,
+        change: argus_core::forge::DefaultChange,
+    ) -> Vec<Effect> {
+        let Some(id) = self.ws.get(&path).and_then(|e| e.id.clone()) else {
+            return vec![];
+        };
+        let after = match &change {
+            argus_core::forge::DefaultChange::Rename { .. } => {
+                "GitHub moves its open pull requests and branch protection; your local \
+                 branches stay (argus offers to switch or rename once it's fetched)"
+            }
+            _ => "your local branches stay (argus offers to switch once it's fetched)",
+        };
+        let question = format!(
+            "On {}, {} of {}/{}? It's the forge's, for everyone's clones; {after}.",
+            id.host,
+            change.label(),
+            id.owner,
+            id.name
+        );
+        self.mode = Mode::Confirm {
+            question,
+            then: Confirmed::DefaultBranch(path, change),
+        };
+        vec![]
+    }
+
+    /// The forge's answer to a default branch change: done, the repo is
+    /// fetched to follow it (and its forge asked again); else why not.
+    fn default_changed(
+        &mut self,
+        path: PathBuf,
+        change: argus_core::forge::DefaultChange,
+        result: Result<(), String>,
+    ) -> Vec<Effect> {
+        let name = self.name_of(&path);
+        if let Err(e) = result {
+            self.error(format!("{name}: not changed: {e}"));
+            return vec![];
+        }
+        if let Some(look) = self.forge.get_mut(&path) {
+            look.asked = None;
+        }
+        self.info(format!(
+            "{name}: {} done; fetching to follow it",
+            change.label()
+        ));
+        let jobs = self.job(&path, Op::Fetch).into_iter().collect();
+        let mut fx = self.start_jobs(jobs);
+        fx.extend(self.forge_opened());
+        fx
+    }
+
     fn open_branch_pick(&mut self) -> Vec<Effect> {
         let [i] = self.selected()[..] else {
             self.error("check out one repo at a time");
@@ -3640,6 +3838,24 @@ impl App {
     fn confirmed(&mut self, c: Confirmed) -> Vec<Effect> {
         match c {
             Confirmed::EditAgain => self.editing.iter().map(PatchEdit::open).collect(),
+            Confirmed::DefaultBranch(path, change) => {
+                let Some(e) = self.ws.get(&path) else {
+                    return vec![];
+                };
+                let Some(id) = e.id.clone() else {
+                    return vec![];
+                };
+                let Some(kind) = self.ws.config.forge_kind(&id.host).map(String::from) else {
+                    return vec![];
+                };
+                self.info(format!("asking {} to {}…", id.host, change.label()));
+                vec![Effect::ChangeDefault {
+                    path,
+                    kind,
+                    id,
+                    change,
+                }]
+            }
             Confirmed::Ops(ops) => {
                 // a remote to point elsewhere waits for its repo's running
                 // job (the pull that found it renamed) rather than be
@@ -5969,6 +6185,22 @@ impl App {
                 self.error("nothing entered: aborted");
                 vec![]
             }
+            Prompt::DefaultName(path, pick) => {
+                let name = text.trim().to_string();
+                if name.is_empty() {
+                    return self.not_applicable("no name given: nothing changed");
+                }
+                let change = match pick {
+                    DefaultPick::Rename(from) => {
+                        argus_core::forge::DefaultChange::Rename { from, to: name }
+                    }
+                    DefaultPick::Create(at) => {
+                        argus_core::forge::DefaultChange::Create { branch: name, at }
+                    }
+                    DefaultPick::Use(branch) => argus_core::forge::DefaultChange::Use { branch },
+                };
+                self.ask_default(path, change)
+            }
             Prompt::BranchName(paths) => {
                 let name = text.trim().to_string();
                 let jobs = paths
@@ -6246,6 +6478,11 @@ impl App {
                 return self.statuses(vec![(path, *st)]);
             }
             Msg::Branches(path, branches) => self.on_branches(vec![(path, branches)]),
+            Msg::DefaultChanged {
+                path,
+                change,
+                result,
+            } => return self.default_changed(path, change, result),
             Msg::Forge {
                 path,
                 branches,

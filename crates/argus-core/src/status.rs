@@ -1640,6 +1640,27 @@ pub fn remote_only_branches(path: &Path) -> Result<Vec<String>, StatusError> {
     Ok(v)
 }
 
+/// The branches of `remote` as fetched (`origin/x` as `x`), with the
+/// commit each is at, sorted; its `HEAD` isn't one.
+pub fn remote_branches(path: &Path, remote: &str) -> Result<Vec<(String, String)>, StatusError> {
+    let repo = crate::isolation::open(path).map_err(err)?;
+    let refs = repo.references().map_err(err)?;
+    let prefix = format!("refs/remotes/{remote}/");
+    let mut v: Vec<(String, String)> = refs
+        .prefixed(prefix.as_str())
+        .map_err(err)?
+        .filter_map(|r| r.ok())
+        .filter_map(|mut r| {
+            let name = r.name().as_bstr().to_str_lossy().into_owned();
+            let short = name.strip_prefix(&prefix)?.to_string();
+            let id = r.peel_to_id().ok()?.to_string();
+            (short != "HEAD").then_some((short, id))
+        })
+        .collect();
+    v.sort();
+    Ok(v)
+}
+
 /// The repos nested untracked in the work tree, repo-relative.
 pub fn nested_repos(path: &Path) -> Result<Vec<String>, StatusError> {
     Ok(untracked(path, None)?
