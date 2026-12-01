@@ -192,14 +192,8 @@ impl GitHub {
     fn token(&self) -> Option<&str> {
         self.token
             .get_or_init(|| {
-                // (as gh has it: github.com's variables aren't another
-                // host's)
-                let vars = match self.host.eq_ignore_ascii_case("github.com") {
-                    true => ["GH_TOKEN", "GITHUB_TOKEN"],
-                    false => ["GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"],
-                };
-                let env = vars.iter().find_map(|v| (self.env)(v));
-                env.filter(|t| !t.is_empty())
+                let var = argus_core::forge::token_from_env(&self.host, self.env);
+                var.and_then(|v| (self.env)(v))
                     .or_else(|| (self.gh)(&["auth", "token", "--hostname", &self.host]))
             })
             .as_deref()
@@ -374,7 +368,7 @@ impl Forge for GitHub {
     ) -> Result<Option<RepoInfo>, ForgeError> {
         let Some(token) = self.token() else {
             return Err(ForgeError::Auth(
-                "pull requests and issues need a token: gh auth login, or set GH_TOKEN".into(),
+                "pull requests and issues need a token: log in with gh (o l, or argus forge login), or set GH_TOKEN".into(),
             ));
         };
         let branches = &branches[..branches.len().min(MAX_BRANCHES)];
@@ -967,7 +961,7 @@ mod tests {
         let f = std::sync::Arc::new(Fake::default());
         let g = GitHub::with_http("github.com", Box::new(f.clone())).with_token(None);
         assert!(
-            matches!(g.info(&id, &[], &[]), Err(ForgeError::Auth(m)) if m.contains("gh auth login"))
+            matches!(g.info(&id, &[], &[]), Err(ForgeError::Auth(m)) if m.contains("log in with gh"))
         );
         assert!(f.posted.lock().unwrap().is_empty());
         // enterprise

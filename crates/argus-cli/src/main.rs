@@ -345,6 +345,13 @@ enum ForgeCmd {
         #[arg(long, default_value = "github")]
         forge: String,
     },
+    /// Log in to a GitHub host with gh (`gh auth login`), for argus to use
+    /// its token: gh asks how.
+    Login {
+        /// GitHub host (GitHub Enterprise: your host).
+        #[arg(long, default_value = "github.com")]
+        host: String,
+    },
 }
 
 /// The fix kinds `-k` takes, by name: those that need nothing typed.
@@ -2211,6 +2218,21 @@ fn forge_cmd(cmd: ForgeCmd, json: bool) -> Result<()> {
                         .collect::<String>();
                     println!("{}{tags}", r.id.slug());
                 }
+            }
+        }
+        ForgeCmd::Login { host } => {
+            let env = |v: &str| std::env::var(v).ok();
+            if let Some(why) = argus_core::forge::login_refused(&host, env) {
+                bail!("{why}");
+            }
+            let status = std::process::Command::new("gh")
+                .args(["auth", "login", "--hostname", &host])
+                .status()
+                .map_err(|e| {
+                    anyhow::anyhow!("gh: {e} (gh is GitHub's CLI: https://cli.github.com)")
+                })?;
+            if !status.success() {
+                bail!("gh auth login --hostname {host} failed");
             }
         }
     }

@@ -58,6 +58,31 @@ fn real(p: &Path) -> PathBuf {
     std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
+/// The environment variables a GitHub token for `host` is taken from
+/// before gh's login, the first set winning: as gh has it, github.com's
+/// aren't another host's.
+pub fn token_vars(host: &str) -> [&'static str; 2] {
+    match host.eq_ignore_ascii_case("github.com") {
+        true => ["GH_TOKEN", "GITHUB_TOKEN"],
+        false => ["GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"],
+    }
+}
+
+/// The variable of [`token_vars`] that gives `host`'s token, as `env` has
+/// them: logging in with gh wouldn't change the token argus uses then.
+pub fn token_from_env(host: &str, env: impl Fn(&str) -> Option<String>) -> Option<&'static str> {
+    (token_vars(host).into_iter()).find(|v| env(v).is_some_and(|t| !t.is_empty()))
+}
+
+/// Why logging in to `host` with gh is left alone: a token from `env`
+/// would still come first.
+pub fn login_refused(host: &str, env: impl Fn(&str) -> Option<String>) -> Option<String> {
+    let var = token_from_env(host, env)?;
+    Some(format!(
+        "{var} gives the token for {host}, before gh's login: unset it to use gh's"
+    ))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteRepo {
     pub id: RepoId,
@@ -295,6 +320,38 @@ pub trait Forge: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A token from the environment comes first, by gh's variables for the
+    /// host (an empty one isn't one); then logging in with gh changes
+    /// nothing, and that's said.
+    #[test]
+    fn a_token_from_the_environment_comes_before_ghs_login() {
+        let env = |set: &'static [(&'static str, &'static str)]| {
+            move |v: &str| {
+                set.iter()
+                    .find(|(k, _)| *k == v)
+                    .map(|(_, t)| t.to_string())
+            }
+        };
+        assert_eq!(token_from_env("github.com", env(&[])), None);
+        assert_eq!(login_refused("github.com", env(&[])), None);
+        let both = env(&[("GH_TOKEN", "a"), ("GITHUB_TOKEN", "b")]);
+        assert_eq!(token_from_env("github.com", both), Some("GH_TOKEN"));
+        let second = env(&[("GH_TOKEN", ""), ("GITHUB_TOKEN", "b")]);
+        assert_eq!(token_from_env("GitHub.com", second), Some("GITHUB_TOKEN"));
+        // another host has its own
+        let ghe = env(&[("GH_TOKEN", "a"), ("GITHUB_ENTERPRISE_TOKEN", "e")]);
+        assert_eq!(
+            token_from_env("ghe.corp", ghe),
+            Some("GITHUB_ENTERPRISE_TOKEN")
+        );
+        assert_eq!(token_from_env("ghe.corp", env(&[("GH_TOKEN", "a")])), None);
+        let why = login_refused("ghe.corp", env(&[("GH_ENTERPRISE_TOKEN", "e")])).unwrap();
+        assert!(
+            why.contains("GH_ENTERPRISE_TOKEN") && why.contains("ghe.corp"),
+            "{why}"
+        );
+    }
 
     #[test]
     fn a_path_in_a_directory_forge_has_an_identity() {

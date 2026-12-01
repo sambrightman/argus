@@ -312,6 +312,11 @@ impl MenuId {
                     item('g', "git UI (tools.git_ui)", Action::GitUi),
                     item('e', "editor", Action::Editor),
                     item('w', "forge page in browser", Action::Browse),
+                    item(
+                        'l',
+                        "log in to its GitHub host with gh (gh auth login)",
+                        Action::ForgeLogin,
+                    ),
                 ],
             ),
             MenuId::Ignore => ("Ignore issues", vec![]),

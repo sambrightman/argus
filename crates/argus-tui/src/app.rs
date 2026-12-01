@@ -191,6 +191,9 @@ pub enum Action {
     GitUi,
     Editor,
     Browse,
+    /// Log in to the cursor's repo's GitHub host with gh, the terminal
+    /// handed over.
+    ForgeLogin,
     ToggleAttention,
     ToggleHidden,
     Refresh,
@@ -593,6 +596,9 @@ pub enum Effect {
         login_shell: bool,
     },
     Open(String),
+    /// Forget the forge clients made so far: their tokens were read once,
+    /// and a login has changed them.
+    ForgetForges,
     SaveState,
     /// Write the tag lists' changes since this config to the config file.
     SaveTags(Box<argus_core::Config>),
@@ -802,6 +808,8 @@ pub struct App {
     pub region: Option<RegionStart>,
     /// The patch being edited (`e`), until it's applied or dropped.
     pub editing: Option<PatchEdit>,
+    /// The host gh is logging in to (`o l`), until it's back.
+    pub logging_in: Option<String>,
     /// Lines of a listed repo's details folded or unfolded (Tab) the
     /// other way from how their kind starts (see
     /// [`Seg::open_by_default`]), by their place ([`DetailLine::id`]).
@@ -915,6 +923,7 @@ impl App {
             marked_lines: BTreeSet::new(),
             region: None,
             editing: None,
+            logging_in: None,
             toggled: BTreeMap::new(),
             diffs: HashMap::new(),
             unfold_cache: HashMap::new(),
@@ -2403,6 +2412,7 @@ impl App {
                     .unwrap_or_else(|| "vi".into());
                 return vec![shell_command(&format!("{ed} ."), e.path.clone())];
             }
+            ForgeLogin => return self.forge_login(),
             Browse => {
                 let Some(e) = self.current() else {
                     return vec![];
@@ -2509,6 +2519,63 @@ impl App {
             // the details say it's being looked up
             self.rebuild();
         }
+        fx
+    }
+
+    /// `gh auth login` for the cursor's repo's GitHub host (github.com
+    /// with none), the terminal handed over: gh asks how. Not while a
+    /// token comes from the environment, which argus (and gh) would go on
+    /// using.
+    fn forge_login(&mut self) -> Vec<Effect> {
+        let repo = self.current();
+        let host = match repo.map(|e| e.id.as_ref()) {
+            None => "github.com".to_string(),
+            Some(None) => {
+                return self.not_applicable("this repo has no remote on a forge to log in to");
+            }
+            Some(Some(id)) => id.host.clone(),
+        };
+        if self.ws.config.forge_kind(&host) != Some("github") {
+            return self.not_applicable(&format!(
+                "{host} isn't a GitHub host argus knows (a [[track]] with forge = \"github\")"
+            ));
+        }
+        let env = |v: &str| std::env::var(v).ok();
+        if let Some(why) = argus_core::forge::login_refused(&host, env) {
+            self.info(why);
+            return vec![];
+        }
+        let cwd = repo.map_or_else(
+            || std::env::var_os("HOME").map_or_else(|| ".".into(), PathBuf::from),
+            |e| e.path.clone(),
+        );
+        self.logging_in = Some(host.clone());
+        vec![Effect::Suspend {
+            program: "gh".into(),
+            args: vec!["auth".into(), "login".into(), "--hostname".into(), host],
+            cwd,
+            login_shell: false,
+        }]
+    }
+
+    /// Back from gh's login to `host`: the forge clients are made again,
+    /// to read the token now, and the open details' forges asked again.
+    fn logged_in(&mut self, host: &str, r: Result<(), String>) -> Vec<Effect> {
+        if let Err(e) = r {
+            self.error(format!(
+                "gh auth login --hostname {host}: {e} (gh is GitHub's CLI: https://cli.github.com)"
+            ));
+            return vec![];
+        }
+        for (p, look) in &mut self.forge {
+            let on = |e: &Entry| e.id.as_ref().is_some_and(|id| id.host == host);
+            if self.ws.get(p).is_some_and(on) {
+                look.asked = None;
+            }
+        }
+        self.info(format!("logged in to {host} with gh"));
+        let mut fx = vec![Effect::ForgetForges];
+        fx.extend(self.forge_opened());
         fx
     }
 
@@ -6364,6 +6431,10 @@ impl App {
             }
             Msg::Suspended(r) if self.editing.as_ref().is_some_and(|e| !e.applying) => {
                 return self.edited(r);
+            }
+            Msg::Suspended(r) if self.logging_in.is_some() => {
+                let host = self.logging_in.take().unwrap_or_default();
+                return self.logged_in(&host, r);
             }
             Msg::Suspended(r) => {
                 if let Err(e) = r {

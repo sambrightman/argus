@@ -8758,6 +8758,67 @@ fn pruning_remote_branches_asks_first() {
     assert_eq!(has(&other), "refs/remotes/origin/main");
 }
 
+/// `o l` logs in to the cursor's repo's GitHub host with gh, the terminal
+/// handed over; back, the forge clients are made again (their token was
+/// read once) and the open details' forges asked again. Not for a repo
+/// with no forge; said when gh couldn't run.
+#[test]
+fn logging_in_with_gh_hands_over_the_terminal_then_asks_again() {
+    let (sb, mut app) = setup_with("[ui]\nforge_info = true", |_| {});
+    let r = sb.path("dev/clean");
+    app.cursor = repo_row(&app, &r);
+    app.on_key(code(KeyCode::Tab));
+    let env = |v: &str| std::env::var(v).ok();
+    if let Some(why) = argus_core::forge::login_refused("github.com", env) {
+        // (a token in this test's environment: gh's login wouldn't count)
+        assert!(app.act(Action::ForgeLogin).is_empty());
+        assert_eq!(app.message.as_ref().unwrap().0, why);
+        return;
+    }
+    match app.act(Action::ForgeLogin).as_slice() {
+        [
+            Effect::Suspend {
+                program, args, cwd, ..
+            },
+        ] => {
+            assert_eq!(program, "gh");
+            assert_eq!(args, &["auth", "login", "--hostname", "github.com"]);
+            assert_eq!(cwd, &r);
+        }
+        other => panic!("{other:?}"),
+    }
+    let fx = app.on_msg(Msg::Suspended(Ok(())));
+    assert!(matches!(fx.first(), Some(Effect::ForgetForges)), "{fx:?}");
+    assert!(
+        fx.iter()
+            .any(|e| matches!(e, Effect::Forge { path, .. } if *path == r)),
+        "{fx:?}"
+    );
+    assert_eq!(
+        app.message.as_ref().unwrap().0,
+        "logged in to github.com with gh"
+    );
+    assert!(app.logging_in.is_none());
+    // gh missing: said, with where it's from
+    app.act(Action::ForgeLogin);
+    assert!(
+        app.on_msg(Msg::Suspended(Err("not found".into())))
+            .is_empty()
+    );
+    assert!(
+        app.message
+            .as_ref()
+            .unwrap()
+            .0
+            .contains("https://cli.github.com")
+    );
+    // a repo with no remote: nothing to log in to
+    let (sb, mut app) = setup_with("", |sb| drop(sb.init("dev/local")));
+    app.cursor = repo_row(&app, &sb.path("dev/local"));
+    assert!(app.act(Action::ForgeLogin).is_empty());
+    assert!(app.message.as_ref().unwrap().0.contains("no remote"));
+}
+
 fn issue_row(app: &App, name: &str) -> usize {
     app.rows
         .iter()

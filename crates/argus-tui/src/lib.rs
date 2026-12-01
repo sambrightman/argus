@@ -790,6 +790,7 @@ impl Runtime {
                     app.report_error(format!("{opener} {url}: {e}"));
                 }
             }
+            Effect::ForgetForges => self.forges = Default::default(),
             suspend @ Effect::Suspend { .. } => return vec![suspend],
         }
         vec![]
