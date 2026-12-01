@@ -256,11 +256,7 @@ impl MenuId {
                         "reattach detached HEAD to its branch",
                         Action::Reattach,
                     ),
-                    item(
-                        'c',
-                        "create a branch at HEAD and check it out…",
-                        Action::NewBranch,
-                    ),
+                    item('c', "create a branch and check it out…", Action::NewBranch),
                     item(
                         'x',
                         "delete merged branches (upstream gone or none)…",

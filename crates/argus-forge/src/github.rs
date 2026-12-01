@@ -383,7 +383,7 @@ impl Forge for GitHub {
                     self.http
                         .post(&format!("{repo}/git/refs"), Some(token), &body),
                 )?;
-                if r.status != 201 {
+                if !matches!(r.status, 200 | 201) {
                     return Err(refused(&r, &format!("commit {at}")));
                 }
                 make_default(branch)

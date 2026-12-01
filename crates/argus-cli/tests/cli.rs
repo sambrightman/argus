@@ -3031,7 +3031,14 @@ fn forge_default_asks_then_changes_it_on_github() {
     let o = run(&["forge", "default", "feat", "acme/feature"]);
     assert!(!o.status.success());
     assert!(requests.try_iter().next().is_none(), "nothing sent unasked");
-    let o = run(&["forge", "default", "feat", "acme/feature", "acme/clean", "--yes"]);
+    let o = run(&[
+        "forge",
+        "default",
+        "feat",
+        "acme/feature",
+        "acme/clean",
+        "--yes",
+    ]);
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(o.status.success(), "{err}");
     // clean's remote has no feat: left out, said
@@ -3056,4 +3063,69 @@ fn forge_default_asks_then_changes_it_on_github() {
         out.contains("acme/feature: ") && out.contains("make feat the default branch"),
         "{out}"
     );
+}
+
+/// `--create` makes a new default at the current branch's commit on the
+/// remote, or `--from` another's; `--from` needs `--create`.
+#[test]
+fn forge_default_create_starts_where_asked() {
+    let sb = Sandbox::new();
+    three(&sb);
+    let f = sb.path("dev/feature");
+    let tip = |b: &str| git(&f, &["rev-parse", b]).trim().to_string();
+    let (base, requests) = fake_api("{}");
+    let run = |args: &[&str]| {
+        let o = argus(&sb)
+            .env("ARGUS_GITHUB_API", &base)
+            .env("GH_TOKEN", "tok")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        requests.try_iter().collect::<Vec<String>>()
+    };
+    let sent = run(&[
+        "forge",
+        "default",
+        "trunk",
+        "acme/feature",
+        "--create",
+        "--yes",
+    ]);
+    assert!(
+        sent[0].starts_with("POST /repos/acme/feature/git/refs "),
+        "{sent:?}"
+    );
+    let want = format!(
+        r#"{{"ref":"refs/heads/trunk","sha":"{}"}}"#,
+        tip("origin/feat")
+    );
+    assert!(sent[0].ends_with(&want), "{sent:?}");
+    assert!(
+        sent[1].starts_with("PATCH /repos/acme/feature "),
+        "{sent:?}"
+    );
+    let sent = run(&[
+        "forge",
+        "default",
+        "trunk",
+        "acme/feature",
+        "--create",
+        "--from",
+        "origin/main",
+        "--yes",
+    ]);
+    let want = format!(r#""sha":"{}"}}"#, tip("origin/main"));
+    assert!(sent[0].ends_with(&want), "{sent:?}");
+    argus(&sb)
+        .args([
+            "forge",
+            "default",
+            "trunk",
+            "acme/feature",
+            "--from",
+            "main",
+        ])
+        .assert()
+        .failure();
 }

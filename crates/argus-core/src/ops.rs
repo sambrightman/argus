@@ -40,9 +40,13 @@ pub enum Op {
     SwitchTrack {
         remote_branch: String,
     },
-    /// `git switch -c`: a new branch at HEAD, checked out.
+    /// `git switch -c`: a new branch at HEAD, or at `start` (a branch,
+    /// local or remote: a remote one becomes its upstream, as git's
+    /// `branch.autoSetupMerge` has it), checked out.
     CreateBranch {
         name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start: Option<String>,
     },
     /// `git remote add`.
     AddRemote {
@@ -327,7 +331,11 @@ impl Op {
             Op::StashDrop { index, .. } => {
                 vec!["stash".into(), "drop".into(), format!("stash@{{{index}}}")]
             }
-            Op::CreateBranch { name } => v(&["switch", "-c", name]),
+            Op::CreateBranch { name, start } => {
+                let mut a = v(&["switch", "-c", name]);
+                a.extend(start.clone());
+                a
+            }
             Op::AddRemote { name, url } => v(&["remote", "add", "--", name, url]),
             Op::SetRemoteUrl { remote, url } => v(&["remote", "set-url", "--", remote, url]),
             Op::Stash {
@@ -494,7 +502,11 @@ impl Op {
             Op::StashPopAt { index, .. } => format!("pop stash@{{{index}}}"),
             Op::StashPopPlain { index, .. } => format!("pop stash@{{{index}}} without its index"),
             Op::StashDrop { index, .. } => format!("drop stash@{{{index}}}"),
-            Op::CreateBranch { name } => format!("create branch {name}"),
+            Op::CreateBranch { name, start: None } => format!("create branch {name}"),
+            Op::CreateBranch {
+                name,
+                start: Some(at),
+            } => format!("create branch {name} at {at}"),
             Op::AddRemote { name, url } => format!("add remote {name} {url}"),
             Op::SetRemoteUrl { remote, url } => format!("point {remote} at {url}"),
             Op::Stash {

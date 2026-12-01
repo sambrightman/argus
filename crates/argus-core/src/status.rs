@@ -1661,6 +1661,26 @@ pub fn remote_branches(path: &Path, remote: &str) -> Result<Vec<(String, String)
     Ok(v)
 }
 
+/// Every branch, local then remote-tracking (`origin/x`), by short name,
+/// each sorted; a remote's `HEAD` isn't one.
+pub fn branch_names(path: &Path) -> Result<Vec<String>, StatusError> {
+    let repo = crate::isolation::open(path).map_err(err)?;
+    let refs = repo.references().map_err(err)?;
+    let mut v = vec![];
+    for prefix in ["refs/heads/", "refs/remotes/"] {
+        let mut names: Vec<String> = refs
+            .prefixed(prefix)
+            .map_err(err)?
+            .filter_map(|r| r.ok())
+            .map(|r| r.name().shorten().to_str_lossy().into_owned())
+            .filter(|n| !n.ends_with("/HEAD"))
+            .collect();
+        names.sort();
+        v.extend(names);
+    }
+    Ok(v)
+}
+
 /// The repos nested untracked in the work tree, repo-relative.
 pub fn nested_repos(path: &Path) -> Result<Vec<String>, StatusError> {
     Ok(untracked(path, None)?

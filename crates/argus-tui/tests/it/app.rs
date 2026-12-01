@@ -3300,7 +3300,8 @@ fn branch_and_remote_prompts_ask_then_run() {
         [Effect::Jobs(j)] => assert_eq!(
             j[0].op,
             Op::CreateBranch {
-                name: "rescue".into()
+                name: "rescue".into(),
+                start: None
             }
         ),
         other => panic!("{other:?}"),
@@ -6220,33 +6221,83 @@ fn branches_are_checked_out_from_a_list_or_the_previous_one() {
     }
 }
 
-/// `b c` creates a branch at HEAD and checks it out, on any branch, not
-/// only a detached HEAD (the branch fix).
+/// `b c` creates a branch and checks it out, on any branch, not only a
+/// detached HEAD (the branch fix): where it starts is picked first, as
+/// magit has it, the current branch first, then its upstream (saying how
+/// they differ), then the other branches, local and remote. A remote one
+/// becomes its upstream.
 #[test]
-fn a_branch_is_created_from_any_head() {
-    let (_sb, mut app) = setup("");
-    app.cursor = app
-        .rows
-        .iter()
-        .position(|r| matches!(r, Row::Repo(i) if app.ws.entries[*i].path.ends_with("clean")))
-        .unwrap();
+fn a_branch_is_created_from_any_head_where_you_pick() {
+    let (sb, mut app) = setup_with("", |sb| commit(&sb.path("dev/feature"), "mine"));
+    let r = sb.path("dev/feature");
+    app.cursor = repo_row(&app, &r);
     app.on_key(key('b'));
     assert!(
         menu_items(&app)
             .iter()
-            .any(|l| l == "c create a branch at HEAD and check it out…"),
+            .any(|l| l == "c create a branch and check it out…"),
         "{:?}",
         menu_items(&app)
     );
     app.on_key(key('c'));
+    match &app.mode {
+        Mode::Pick { labels, .. } => assert_eq!(
+            labels,
+            &[
+                "feat (the current branch)",
+                "origin/feat (its upstream: you're 1 ahead)",
+                "main",
+                "origin/main"
+            ]
+        ),
+        _ => panic!("no list"),
+    }
+    // Enter: the current branch, as HEAD
+    app.on_key(code(KeyCode::Enter));
     assert!(matches!(app.mode, Mode::Input { .. }));
     for c in "wip".chars() {
         app.on_key(key(c));
     }
     match app.on_key(code(KeyCode::Enter)).as_slice() {
-        [Effect::Jobs(j)] => assert_eq!(j[0].op, Op::CreateBranch { name: "wip".into() }),
+        [Effect::Jobs(j)] => assert_eq!(
+            j[0].op,
+            Op::CreateBranch {
+                name: "wip".into(),
+                start: None
+            }
+        ),
         other => panic!("{other:?}"),
     }
+    app.running.clear();
+    // another, typed: there, tracking it
+    app.act(Action::NewBranch);
+    for c in "origin/main".chars() {
+        app.on_key(key(c));
+    }
+    app.on_key(code(KeyCode::Enter));
+    for c in "fresh".chars() {
+        app.on_key(key(c));
+    }
+    let (path, op) = match app.on_key(code(KeyCode::Enter)).as_slice() {
+        [Effect::Jobs(j)] => (j[0].path.clone(), j[0].op.clone()),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        op,
+        Op::CreateBranch {
+            name: "fresh".into(),
+            start: Some("origin/main".into())
+        }
+    );
+    assert!(finish(&mut app, path, op));
+    assert_eq!(
+        git(&r, &["rev-parse", "--abbrev-ref", "HEAD@{u}"]).trim(),
+        "origin/main"
+    );
+    assert_eq!(
+        git(&r, &["rev-parse", "HEAD"]),
+        git(&r, &["rev-parse", "origin/main"])
+    );
 }
 
 /// `b s` / `b S`: spin-off and spin-out, asking for the new branch's name.
@@ -8826,7 +8877,7 @@ fn logging_in_with_gh_hands_over_the_terminal_then_asks_again() {
 #[test]
 fn the_default_branch_is_changed_on_the_forge_after_asking() {
     use argus_core::forge::DefaultChange;
-    let (sb, mut app) = setup_with("", |_| {});
+    let (sb, mut app) = setup_with("", |sb| commit(&sb.path("dev/feature"), "mine"));
     let r = sb.path("dev/feature");
     app.cursor = repo_row(&app, &r);
     let open = |app: &mut App| -> Vec<String> {
@@ -8839,7 +8890,7 @@ fn the_default_branch_is_changed_on_the_forge_after_asking() {
     let labels = open(&mut app);
     assert_eq!(labels.len(), 3, "{labels:?}");
     assert!(labels[0].starts_with("rename main"), "{labels:?}");
-    assert!(labels[1].starts_with("a new branch at main"), "{labels:?}");
+    assert!(labels[1].starts_with("a new branch…"), "{labels:?}");
     assert_eq!(labels[2], "make feat the default");
     // another branch: asked, no leaves it
     app.act(Action::PickBranch(2));
@@ -8904,14 +8955,26 @@ fn the_default_branch_is_changed_on_the_forge_after_asking() {
         ),
         other => panic!("{other:?}"),
     }
-    // a new one, at the default's commit
+    // a new one: where it starts picked from the remote's branches (what
+    // GitHub has), the current branch's first, saying how yours differs
     open(&mut app);
     app.act(Action::PickBranch(1));
+    match &app.mode {
+        Mode::Pick { labels, .. } => assert_eq!(
+            labels,
+            &[
+                "origin/feat (your feat is 1 ahead: those commits aren't on github.com)",
+                "origin/main"
+            ]
+        ),
+        _ => panic!("no list"),
+    }
+    app.on_key(code(KeyCode::Enter));
     for c in "trunk".chars() {
         app.on_key(key(c));
     }
     app.on_key(code(KeyCode::Enter));
-    let at = git(&r, &["rev-parse", "origin/main"]).trim().to_string();
+    let at = git(&r, &["rev-parse", "origin/feat"]).trim().to_string();
     match app.on_key(key('y')).as_slice() {
         [Effect::ChangeDefault { change, .. }] => assert_eq!(
             change,

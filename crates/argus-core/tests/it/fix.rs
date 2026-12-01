@@ -1108,6 +1108,7 @@ fn commits_on_no_branch_get_a_branch_by_name_never_automatically() {
     let named = argus_core::fix::Fix {
         op: Op::CreateBranch {
             name: "rescue".into(),
+            start: None,
         },
         ..f.clone()
     };

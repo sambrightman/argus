@@ -2105,3 +2105,63 @@ fn diff_context_is_read_when_its_a_count() {
         assert_eq!(st(&r).diff_context, read, "{value}");
     }
 }
+
+/// Branches to start a new one at: local then remote-tracking, without a
+/// remote's HEAD; a remote's alone, with their commits.
+#[test]
+fn branches_are_listed_to_start_from() {
+    let sb = Sandbox::new();
+    sb.remote("acme", "w");
+    let r = sb.clone_as_github("acme", "w", "dev/w");
+    git(&r, &["switch", "-q", "-c", "feat"]);
+    commit(&r, "feat");
+    git(&r, &["push", "-q", "-u", "origin", "feat"]);
+    git(&r, &["branch", "local-only"]);
+    assert_eq!(
+        argus_core::status::branch_names(&r).unwrap(),
+        ["feat", "local-only", "main", "origin/feat", "origin/main"]
+    );
+    let tip = |b: &str| git(&r, &["rev-parse", b]).trim().to_string();
+    assert_eq!(
+        argus_core::status::remote_branches(&r, "origin").unwrap(),
+        [
+            ("feat".to_string(), tip("origin/feat")),
+            ("main".to_string(), tip("origin/main")),
+        ]
+    );
+    assert!(
+        argus_core::status::remote_branches(&r, "nowhere")
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// A branch created at a remote one starts there and tracks it; at none,
+/// at HEAD, as before.
+#[test]
+fn a_branch_is_created_where_it_starts() {
+    use argus_core::ops::{Op, run};
+    let sb = Sandbox::new();
+    sb.remote("acme", "w");
+    let r = sb.clone_as_github("acme", "w", "dev/w");
+    commit(&r, "ahead");
+    let at = Op::CreateBranch {
+        name: "fresh".into(),
+        start: Some("origin/main".into()),
+    };
+    assert_eq!(at.label(), "create branch fresh at origin/main");
+    assert!(run(&r, &at).success);
+    let tip = |b: &str| git(&r, &["rev-parse", b]).trim().to_string();
+    assert_eq!(tip("HEAD"), tip("origin/main"));
+    assert_eq!(
+        git(&r, &["rev-parse", "--abbrev-ref", "HEAD@{u}"]).trim(),
+        "origin/main"
+    );
+    let here = Op::CreateBranch {
+        name: "here".into(),
+        start: None,
+    };
+    assert_eq!(here.label(), "create branch here");
+    assert!(run(&r, &here).success);
+    assert_eq!(tip("HEAD"), tip("origin/main"));
+}

@@ -699,6 +699,8 @@ pub enum Prompt {
     /// For a stash of that kind.
     StashMessage(StashKind),
     BranchName(Vec<PathBuf>),
+    /// A new branch (`b c`) in that repo, starting there (`None`: HEAD).
+    BranchNameAt(PathBuf, Option<String>),
     /// The message a squash commit of the commit adds (`true`: instant).
     SquashMessage(PathBuf, String, bool),
     /// The new branch's name for a spin-off (`true`: spin-out).
@@ -758,6 +760,17 @@ pub enum Confirmed {
     DefaultBranch(PathBuf, argus_core::forge::DefaultChange),
 }
 
+/// What the lines of an open pick list do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Picks {
+    /// An operation each (a branch to check out, a stash to pop or drop).
+    Ops(Vec<Op>),
+    /// A way to change the default branch on the forge each.
+    Default(Vec<DefaultPick>),
+    /// Where a new branch starts (`b c`): `None` for HEAD.
+    Start(Vec<Option<String>>),
+}
+
 /// A way to change the default branch, as listed to pick from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DefaultPick {
@@ -765,7 +778,9 @@ pub enum DefaultPick {
     Use(String),
     /// Rename the default (this one now), to a name asked.
     Rename(String),
-    /// A new branch at this commit (the default's), named as asked.
+    /// A new branch: where it starts is picked next.
+    New,
+    /// A new branch at this commit, named as asked.
     Create(String),
 }
 
@@ -895,9 +910,7 @@ pub struct App {
     pick: Option<CommitPick>,
     /// What each line of an open pick list (branches to check out,
     /// stashes to pop or drop) does, and where.
-    picks: Option<(PathBuf, Vec<Op>)>,
-    /// What each line of an open default branch list does, and where.
-    default_picks: Option<(PathBuf, Vec<DefaultPick>)>,
+    picks: Option<(PathBuf, Picks)>,
     pub log: Vec<LogEntry>,
     pub show_log: bool,
     /// Everything said and done this session (see [`Happened`]), oldest
@@ -975,7 +988,6 @@ impl App {
             gitignore: None,
             pick: None,
             picks: None,
-            default_picks: None,
             log: vec![],
             show_log: false,
             history: vec![],
@@ -1522,7 +1534,6 @@ impl App {
                     _ => match editor.handle(k) {
                         Edit::Cancel => {
                             self.picks = None;
-                            self.default_picks = None;
                             self.mode = Mode::Normal;
                         }
                         Edit::Submit => {
@@ -1532,7 +1543,6 @@ impl App {
                                 return self.act(Action::PickBranch(i));
                             }
                             self.picks = None;
-                            self.default_picks = None;
                         }
                         Edit::Changed => {
                             let mut f = crate::fuzzy::Fuzzy::new(&editor.text());
@@ -1924,20 +1934,21 @@ impl App {
             }
             Checkout => return self.open_branch_pick(),
             DefaultBranchMenu => return self.open_default_pick(),
-            PickBranch(n) if self.default_picks.is_some() => {
-                if let Some((path, mut picks)) = self.default_picks.take()
-                    && n < picks.len()
-                {
-                    return self.default_picked(path, picks.swap_remove(n));
-                }
-            }
-            PickBranch(n) => {
-                if let Some((path, mut ops)) = self.picks.take()
-                    && n < ops.len()
-                {
+            PickBranch(n) => match self.picks.take() {
+                Some((path, Picks::Ops(mut ops))) if n < ops.len() => {
                     return self.run_or_ask(path, ops.swap_remove(n));
                 }
-            }
+                Some((path, Picks::Default(mut picks))) if n < picks.len() => {
+                    return self.default_picked(path, picks.swap_remove(n));
+                }
+                Some((path, Picks::Start(mut starts))) if n < starts.len() => {
+                    self.mode = Mode::Input {
+                        prompt: Prompt::BranchNameAt(path, starts.swap_remove(n)),
+                        editor: LineEditor::default(),
+                    };
+                }
+                _ => {}
+            },
             CheckoutPrevious => {
                 let [i] = self.selected()[..] else {
                     self.error("check out one repo at a time");
@@ -2192,6 +2203,10 @@ impl App {
                     .collect();
                 if targets.is_empty() {
                     return self.not_applicable("a bare repo has no HEAD to branch from");
+                }
+                // one repo: where it starts is picked first, as magit has it
+                if let [one] = &targets[..] {
+                    return self.open_start_pick(one.clone());
                 }
                 self.mode = Mode::Input {
                     prompt: Prompt::BranchName(targets),
@@ -2796,13 +2811,6 @@ impl App {
                 return vec![];
             }
         };
-        let Some(at) = branches
-            .iter()
-            .find(|b| b.0 == default)
-            .map(|b| b.1.clone())
-        else {
-            return self.not_applicable(&format!("{remote}/{default} isn't here: fetch first"));
-        };
         let mut lines = vec![
             (
                 format!("rename {default}"),
@@ -2811,8 +2819,8 @@ impl App {
             ),
             (
                 "new".to_string(),
-                format!("a new branch at {default}'s commit…"),
-                DefaultPick::Create(at),
+                "a new branch… (where it starts picked next)".to_string(),
+                DefaultPick::New,
             ),
         ];
         lines.extend(
@@ -2838,7 +2846,21 @@ impl App {
             labels.push(l);
             picks.push(p);
         }
-        self.default_picks = Some((path, picks));
+        self.open_pick(title, path, names, labels, Picks::Default(picks));
+        vec![]
+    }
+
+    /// Opens a pick list: lines named `names` (matched as typed), shown as
+    /// `labels`, doing what `picks` says, in the repo at `path`.
+    fn open_pick(
+        &mut self,
+        title: String,
+        path: PathBuf,
+        names: Vec<String>,
+        labels: Vec<String>,
+        picks: Picks,
+    ) {
+        self.picks = Some((path, picks));
         self.mode = Mode::Pick {
             title,
             editor: LineEditor::new(""),
@@ -2847,6 +2869,145 @@ impl App {
             names,
             cursor: 0,
         };
+    }
+
+    /// Where a new branch starts (`b c`), the current branch first (HEAD
+    /// when detached), then its upstream, the other local branches and
+    /// the remote ones: any of them, as magit has it.
+    fn open_start_pick(&mut self, path: PathBuf) -> Vec<Effect> {
+        let Some(e) = self.ws.get(&path) else {
+            return vec![];
+        };
+        let Some(s) = e.status() else {
+            return vec![];
+        };
+        let head = match &s.head {
+            argus_core::status::Head::Branch(b) => (b.clone(), format!("{b} (the current branch)")),
+            argus_core::status::Head::Detached(_) => (
+                "HEAD".to_string(),
+                "HEAD (the commit checked out)".to_string(),
+            ),
+            // nothing to start from but where HEAD will be
+            argus_core::status::Head::Unborn(_) => {
+                self.mode = Mode::Input {
+                    prompt: Prompt::BranchNameAt(path, None),
+                    editor: LineEditor::default(),
+                };
+                return vec![];
+            }
+        };
+        let all = match argus_core::status::branch_names(&path) {
+            Ok(all) => all,
+            Err(err) => {
+                self.error(err.to_string());
+                return vec![];
+            }
+        };
+        let upstream = s.upstream.as_ref().filter(|t| !t.gone);
+        let mut lines: Vec<(String, String, Option<String>)> = vec![(head.0.clone(), head.1, None)];
+        if let Some(t) = upstream {
+            let state = match (t.ahead, t.behind) {
+                (0, 0) => String::new(),
+                (a, 0) => format!(": you're {a} ahead"),
+                (0, b) => format!(": you're {b} behind"),
+                (a, b) => format!(": you're {a} ahead, {b} behind"),
+            };
+            let label = format!("{} (its upstream{state})", t.name);
+            lines.push((t.name.clone(), label, Some(t.name.clone())));
+        }
+        let taken: Vec<String> = lines.iter().map(|l| l.0.clone()).collect();
+        lines.extend(
+            all.into_iter()
+                .filter(|n| !taken.contains(n))
+                .map(|n| (n.clone(), n.clone(), Some(n))),
+        );
+        let title = format!("New branch starts at · {}", e.display_name());
+        let (mut names, mut labels, mut starts) = (vec![], vec![], vec![]);
+        for (n, l, st) in lines {
+            names.push(n);
+            labels.push(l);
+            starts.push(st);
+        }
+        self.open_pick(title, path, names, labels, Picks::Start(starts));
+        vec![]
+    }
+
+    /// Where a new default branch starts on the forge: one of the remote's
+    /// branches (what the forge has), the current branch's first, then the
+    /// default; each saying how the local branch tracking it differs.
+    fn open_new_default_pick(&mut self, path: PathBuf) -> Vec<Effect> {
+        let Some(e) = self.ws.get(&path) else {
+            return vec![];
+        };
+        let (Some(s), Some(id)) = (e.status(), e.id.as_ref()) else {
+            return vec![];
+        };
+        let (Some(remote), Some(default)) = (s.remote.clone(), s.default_branch.clone()) else {
+            return vec![];
+        };
+        let mut branches = match argus_core::status::remote_branches(&path, &remote) {
+            Ok(b) => b,
+            Err(err) => {
+                self.error(err.to_string());
+                return vec![];
+            }
+        };
+        if branches.is_empty() {
+            return self.not_applicable(&format!("{remote} has no branches here: fetch first"));
+        }
+        let prefix = format!("{remote}/");
+        let current = s
+            .upstream
+            .as_ref()
+            .and_then(|t| t.name.strip_prefix(&prefix));
+        let rank = |b: &str| match () {
+            _ if Some(b) == current => 0,
+            _ if b == default => 1,
+            _ => 2,
+        };
+        branches.sort_by_key(|(b, _)| rank(b));
+        let host = id.host.clone();
+        let lines: Vec<(String, String, DefaultPick)> = branches
+            .into_iter()
+            .map(|(b, at)| {
+                let theirs = format!("{remote}/{b}");
+                let tracking = s.branches.iter().find_map(|l| {
+                    let t = l
+                        .upstream
+                        .as_ref()
+                        .filter(|t| t.name == theirs && !t.gone)?;
+                    Some((l.name.as_str(), t))
+                });
+                let note = match tracking {
+                    Some((l, t)) if t.ahead > 0 && t.behind > 0 => format!(
+                        " (your {l} is {} ahead, {} behind: those commits aren't on {host})",
+                        t.ahead, t.behind
+                    ),
+                    Some((l, t)) if t.ahead > 0 => format!(
+                        " (your {l} is {} ahead: those commits aren't on {host})",
+                        t.ahead
+                    ),
+                    Some((l, t)) if t.behind > 0 => format!(" (your {l} is {} behind)", t.behind),
+                    _ => String::new(),
+                };
+                (
+                    theirs.clone(),
+                    format!("{theirs}{note}"),
+                    DefaultPick::Create(at),
+                )
+            })
+            .collect();
+        let title = format!(
+            "New default branch on {host} starts at · {}",
+            e.display_name()
+        );
+        let (mut names, mut labels, mut picks) = (vec![], vec![], vec![]);
+        for (n, l, p) in lines {
+            names.push(n);
+            labels.push(l);
+            picks.push(p);
+        }
+        self.open_pick(title, path, names, labels, Picks::Default(picks));
         vec![]
     }
 
@@ -2856,6 +3017,7 @@ impl App {
             DefaultPick::Use(branch) => {
                 self.ask_default(path, argus_core::forge::DefaultChange::Use { branch })
             }
+            DefaultPick::New => self.open_new_default_pick(path),
             pick => {
                 self.mode = Mode::Input {
                     prompt: Prompt::DefaultName(path, pick),
@@ -2965,7 +3127,7 @@ impl App {
             labels.push(l);
             ops.push(op);
         }
-        self.picks = Some((path, ops));
+        self.picks = Some((path, Picks::Ops(ops)));
         self.mode = Mode::Pick {
             title,
             editor: LineEditor::new(""),
@@ -5994,7 +6156,7 @@ impl App {
             let path = e.path.clone();
             return self.run_or_ask(path, ops.remove(0));
         }
-        self.picks = Some((e.path.clone(), ops));
+        self.picks = Some((e.path.clone(), Picks::Ops(ops)));
         self.mode = Mode::Pick {
             title: format!("{title} · {}", e.display_name()),
             editor: LineEditor::new(""),
@@ -6198,14 +6360,32 @@ impl App {
                         argus_core::forge::DefaultChange::Create { branch: name, at }
                     }
                     DefaultPick::Use(branch) => argus_core::forge::DefaultChange::Use { branch },
+                    DefaultPick::New => return vec![],
                 };
                 self.ask_default(path, change)
+            }
+            Prompt::BranchNameAt(path, start) => {
+                let name = text.trim().to_string();
+                if name.is_empty() {
+                    return self.not_applicable("no name given: no branch created");
+                }
+                let jobs = self
+                    .job(&path, Op::CreateBranch { name, start })
+                    .into_iter()
+                    .collect();
+                self.start_jobs(jobs)
             }
             Prompt::BranchName(paths) => {
                 let name = text.trim().to_string();
                 let jobs = paths
                     .iter()
-                    .filter_map(|p| self.job(p, Op::CreateBranch { name: name.clone() }))
+                    .filter_map(|p| {
+                        let op = Op::CreateBranch {
+                            name: name.clone(),
+                            start: None,
+                        };
+                        self.job(p, op)
+                    })
                     .collect();
                 self.start_jobs(jobs)
             }

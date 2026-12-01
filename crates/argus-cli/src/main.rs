@@ -359,10 +359,14 @@ enum ForgeCmd {
         /// requests and branch protection along).
         #[arg(long, conflicts_with = "create")]
         rename: bool,
-        /// Create NAME at the default branch's commit, then make it the
-        /// default.
+        /// Create NAME on the forge, then make it the default: at the
+        /// commit of `--from`.
         #[arg(long)]
         create: bool,
+        /// With `--create`: the remote's branch it starts at [default: the
+        /// current branch's on that remote, else the default branch].
+        #[arg(long, value_name = "BRANCH", requires = "create")]
+        from: Option<String>,
     },
     /// Log in to a GitHub host with gh (`gh auth login`), for argus to use
     /// its token: gh asks how.
@@ -641,12 +645,13 @@ fn run() -> Result<()> {
                     patterns,
                     rename,
                     create,
+                    from,
                 },
         } => {
             scan(&mut ws);
             let how = match (rename, create) {
                 (true, _) => DefaultHow::Rename,
-                (_, true) => DefaultHow::Create,
+                (_, true) => DefaultHow::Create(from),
                 _ => DefaultHow::Use,
             };
             default_cmd(&ws, &name, &patterns, how, json, cli.yes)?;
@@ -1006,11 +1011,13 @@ fn root_cmd(ctx: &Ctx, cmd: RootCmd, json: bool) -> Result<()> {
     Ok(())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum DefaultHow {
     Use,
     Rename,
-    Create,
+    /// At the remote's branch named, else the current branch's there,
+    /// else the default.
+    Create(Option<String>),
 }
 
 /// The change making `name` the default of the repo `e`, as `how` says;
@@ -1018,7 +1025,7 @@ enum DefaultHow {
 fn default_change(
     e: &argus_core::workspace::Entry,
     name: &str,
-    how: DefaultHow,
+    how: &DefaultHow,
 ) -> std::result::Result<argus_core::forge::DefaultChange, String> {
     use argus_core::forge::DefaultChange;
     let s = e.status().ok_or("no status")?;
@@ -1049,11 +1056,22 @@ fn default_change(
             from: default.clone(),
             to: name.into(),
         },
-        DefaultHow::Create => DefaultChange::Create {
-            branch: name.into(),
-            at: tip(default)
-                .ok_or_else(|| format!("{remote}/{default} isn't here: fetch first"))?,
-        },
+        DefaultHow::Create(from) => {
+            let prefix = format!("{remote}/");
+            let current = s
+                .upstream
+                .as_ref()
+                .and_then(|t| t.name.strip_prefix(&prefix));
+            let start = match from {
+                Some(f) => f.strip_prefix(&prefix).unwrap_or(f),
+                None => current.filter(|c| tip(c).is_some()).unwrap_or(default),
+            };
+            DefaultChange::Create {
+                branch: name.into(),
+                at: tip(start)
+                    .ok_or_else(|| format!("{remote}/{start} isn't here: fetch first"))?,
+            }
+        }
     })
 }
 
@@ -1078,7 +1096,7 @@ fn default_cmd(
             eprintln!("{repo}: left out: not on a GitHub host argus knows");
             continue;
         };
-        match default_change(e, name, how) {
+        match default_change(e, name, &how) {
             Ok(change) => planned.push((repo, e.path.clone(), id.clone(), change)),
             Err(why) => eprintln!("{repo}: left out: {why}"),
         }

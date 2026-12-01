@@ -421,6 +421,7 @@ pub fn plan(s: &RepoStatus, stash: &StashConfig) -> Vec<Fix> {
             kind: FixKind::Branch,
             op: Op::CreateBranch {
                 name: String::new(),
+                start: None,
             },
             reason: format!("{} commit(s) on no branch", s.detached_orphans),
         });
@@ -871,7 +872,7 @@ pub fn simulate(s: &RepoStatus, f: &Fix) -> RepoStatus {
                 }
             }
         }
-        Op::CreateBranch { name } => {
+        Op::CreateBranch { name, .. } => {
             for b in &mut s.branches {
                 b.is_head = false;
             }

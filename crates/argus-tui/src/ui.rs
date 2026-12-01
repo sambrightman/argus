@@ -606,6 +606,10 @@ fn draw_status(f: &mut Frame, app: &App, v: &View, area: Rect) {
                 ),
                 Prompt::StashMessage(_) => "stash message (empty for the usual): ".to_string(),
                 Prompt::BranchName(p) => format!("new branch at HEAD ({} repo(s)): ", p.len()),
+                Prompt::BranchNameAt(_, start) => format!(
+                    "new branch at {}: ",
+                    start.as_deref().unwrap_or("the current branch")
+                ),
                 Prompt::SquashMessage(_, c, instant) => format!(
                     "{}squash into {} (message to add; empty for none): ",
                     if *instant { "instant " } else { "" },

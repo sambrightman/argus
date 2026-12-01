@@ -11,7 +11,8 @@ Releasing).
 
 ### New
 
-- Change a repo's default branch on GitHub: `b D` in the TUI (rename it, a new branch at its commit, or another of the remote's branches) or `argus forge default NAME PATTERNS… [--rename|--create]`. Always asked first; the repo is fetched after, to follow it. It needs admin rights on the repo.
+- In the TUI, creating a branch (`b c`) picks where it starts first, as magit does: the current branch (or HEAD when detached), its upstream (saying if you're ahead or behind), then the other branches, local and remote; a remote one becomes its upstream.
+- Change a repo's default branch on GitHub: `b D` in the TUI (rename it, a new branch starting at one of the remote's branches, or another of them) or `argus forge default NAME PATTERNS… [--rename|--create [--from BRANCH]]`. Always asked first; the repo is fetched after, to follow it. It needs admin rights on the repo.
 - Log in to GitHub with gh from argus: `o l` in the TUI (for the repo's host, the terminal handed over; its forge is asked again with the new token after) or `argus forge login [--host HOST]`.
 - A fetch or pull by argus keeps the clone's idea of each remote's default branch the remote's (`followRemoteHEAD`, unless you've set it), so a default renamed on GitHub (`master` to `main`) is followed: off the old one, `switch-default` offers the new. Local branches never move on a fetch; `rename-to-default` (`x n`, only when chosen) renames the old default's branch to the new name and upstream.
 - Beside each fetch, argus asks the remote which of its branches it no longer has (`git remote prune --dry-run`, unless your config prunes anyway): they show as an issue, and `prune-remote-refs` (`x o`, asked first) prunes just those.
