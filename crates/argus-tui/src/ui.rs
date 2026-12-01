@@ -701,6 +701,7 @@ fn draw_menu(f: &mut Frame, app: &App, v: &View, area: Rect) -> Option<std::ops:
         crate::menu::MenuId::Ignore
         | crate::menu::MenuId::Gitignore
         | crate::menu::MenuId::Across
+        | crate::menu::MenuId::DefaultBranch
         | crate::menu::MenuId::PickCommit => {
             format!(" {} ", menu.title)
         }

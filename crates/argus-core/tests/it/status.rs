@@ -2165,3 +2165,79 @@ fn a_branch_is_created_where_it_starts() {
     assert!(run(&r, &here).success);
     assert_eq!(tip("HEAD"), tip("origin/main"));
 }
+
+/// What gets a branch's commit to the remote before the forge starts
+/// something there: nothing when it's there already, a push to its own
+/// name when ahead or gone, publishing when it has no upstream; refused
+/// when it would need force.
+#[test]
+fn a_branch_is_pushed_first_only_when_the_remote_lacks_its_commit() {
+    use argus_core::ops::{Op, push_first};
+    let sb = Sandbox::new();
+    let bare = sb.remote("acme", "w");
+    let r = sb.clone_as_github("acme", "w", "dev/w");
+    git(&r, &["branch", "spike"]);
+    let branch = |name: &str| {
+        st(&r)
+            .branches
+            .into_iter()
+            .find(|b| b.name == name)
+            .unwrap()
+    };
+    let push = |b: &str| Op::PushTo {
+        remote: "origin".into(),
+        branch: b.into(),
+    };
+    assert_eq!(push_first(&branch("main"), "origin"), Ok(None), "level");
+    assert_eq!(
+        push_first(&branch("spike"), "origin"),
+        Ok(Some(Op::PushSetUpstream {
+            remote: "origin".into(),
+            branch: "spike".into()
+        }))
+    );
+    commit(&r, "mine");
+    assert_eq!(
+        push_first(&branch("main"), "origin"),
+        Ok(Some(push("main"))),
+        "ahead"
+    );
+    // behind: the remote has it
+    let seed = sb.path("seed/acme/w");
+    commit(&seed, "theirs");
+    git(
+        &seed,
+        &[
+            "push",
+            "-q",
+            bare.to_str().unwrap(),
+            "main:refs/heads/other",
+        ],
+    );
+    git(&r, &["fetch", "-q"]);
+    git(&r, &["branch", "--track", "other", "origin/other"]);
+    git(&r, &["branch", "-f", "other", "origin/other~1"]);
+    assert_eq!(push_first(&branch("other"), "origin"), Ok(None), "behind");
+    // ahead and behind: force
+    git(&r, &["switch", "-q", "other"]);
+    commit(&r, "both");
+    let e = push_first(&branch("other"), "origin").unwrap_err();
+    assert!(
+        e.contains("1 ahead and 1 behind origin/other") && e.contains("force"),
+        "{e}"
+    );
+    // tracking another name: pushed to its own
+    git(&r, &["branch", "-u", "origin/main", "spike"]);
+    assert_eq!(
+        push_first(&branch("spike"), "origin"),
+        Ok(Some(push("spike")))
+    );
+    // gone from there: pushed again
+    git(&bare, &["branch", "-D", "other"]);
+    git(&r, &["fetch", "-q", "--prune"]);
+    assert_eq!(
+        push_first(&branch("other"), "origin"),
+        Ok(Some(push("other"))),
+        "gone"
+    );
+}

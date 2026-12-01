@@ -3065,14 +3065,18 @@ fn forge_default_asks_then_changes_it_on_github() {
     );
 }
 
-/// `--create` makes a new default at the current branch's commit on the
-/// remote, or `--from` another's; `--from` needs `--create`.
+/// `--create` makes a new default at your current branch, pushed to its
+/// own name first when it's ahead (the forge creates the new one at its
+/// commit); `--from origin/x` at the remote's; `--from` needs `--create`.
 #[test]
 fn forge_default_create_starts_where_asked() {
     let sb = Sandbox::new();
     three(&sb);
     let f = sb.path("dev/feature");
+    commit(&f, "mine");
     let tip = |b: &str| git(&f, &["rev-parse", b]).trim().to_string();
+    let mine = tip("feat");
+    let remote = sb.path("forge/acme/feature.git");
     let (base, requests) = fake_api("{}");
     let run = |args: &[&str]| {
         let o = argus(&sb)
@@ -3092,15 +3096,19 @@ fn forge_default_create_starts_where_asked() {
         "--create",
         "--yes",
     ]);
+    assert_eq!(
+        git(&remote, &["rev-parse", "feat"]).trim(),
+        mine,
+        "pushed to feat"
+    );
     assert!(
         sent[0].starts_with("POST /repos/acme/feature/git/refs "),
         "{sent:?}"
     );
-    let want = format!(
-        r#"{{"ref":"refs/heads/trunk","sha":"{}"}}"#,
-        tip("origin/feat")
+    assert!(
+        sent[0].ends_with(&format!(r#"{{"ref":"refs/heads/trunk","sha":"{mine}"}}"#)),
+        "{sent:?}"
     );
-    assert!(sent[0].ends_with(&want), "{sent:?}");
     assert!(
         sent[1].starts_with("PATCH /repos/acme/feature "),
         "{sent:?}"
@@ -3108,15 +3116,20 @@ fn forge_default_create_starts_where_asked() {
     let sent = run(&[
         "forge",
         "default",
-        "trunk",
+        "next",
         "acme/feature",
         "--create",
         "--from",
         "origin/main",
         "--yes",
     ]);
-    let want = format!(r#""sha":"{}"}}"#, tip("origin/main"));
-    assert!(sent[0].ends_with(&want), "{sent:?}");
+    assert!(
+        sent[0].ends_with(&format!(
+            r#"{{"ref":"refs/heads/next","sha":"{}"}}"#,
+            tip("origin/main")
+        )),
+        "{sent:?}"
+    );
     argus(&sb)
         .args([
             "forge",
@@ -3128,4 +3141,60 @@ fn forge_default_create_starts_where_asked() {
         ])
         .assert()
         .failure();
+}
+
+/// Your local branch ahead of the remote's of that name: `--push` pushes
+/// it first, as the plan says before asking; without it, GitHub's is made
+/// the default as it is, which the plan says too.
+#[test]
+fn forge_default_push_pushes_your_branch_first() {
+    let sb = Sandbox::new();
+    three(&sb);
+    let f = sb.path("dev/feature");
+    commit(&f, "mine");
+    let tip = |b: &str| git(&f, &["rev-parse", b]).trim().to_string();
+    let (before, mine) = (tip("origin/feat"), tip("feat"));
+    let remote = sb.path("forge/acme/feature.git");
+    let theirs = || git(&remote, &["rev-parse", "feat"]).trim().to_string();
+    let (base, requests) = fake_api("{}");
+    let run = |args: &[&str]| {
+        argus(&sb)
+            .env("ARGUS_GITHUB_API", &base)
+            .env("GH_TOKEN", "tok")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    // asked, without a terminal: refused, nothing pushed, the plan said
+    let o = run(&["forge", "default", "feat", "acme/feature"]);
+    assert!(!o.status.success());
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("make feat the default branch (as origin has it: your feat's 1 commit(s) ahead aren't pushed (--push to))"), "{err}");
+    let o = run(&["forge", "default", "feat", "acme/feature", "--push"]);
+    assert!(!o.status.success());
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        err.contains("push feat to origin/feat, then on github.com, make feat the default branch"),
+        "{err}"
+    );
+    assert_eq!(theirs(), before);
+    assert!(requests.try_iter().next().is_none());
+    // --push --yes: pushed, then made the default
+    let o = run(&[
+        "forge",
+        "default",
+        "feat",
+        "acme/feature",
+        "--push",
+        "--yes",
+    ]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(theirs(), mine, "pushed");
+    let sent: Vec<String> = requests.try_iter().collect();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(
+        sent[0].starts_with("PATCH /repos/acme/feature ")
+            && sent[0].ends_with(r#"{"default_branch":"feat"}"#),
+        "{sent:?}"
+    );
 }

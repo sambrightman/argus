@@ -8870,36 +8870,82 @@ fn logging_in_with_gh_hands_over_the_terminal_then_asks_again() {
     assert!(app.message.as_ref().unwrap().0.contains("no remote"));
 }
 
-/// `b D` lists the ways to change the repo's default branch on GitHub:
-/// rename it, a new branch at its commit, or another of the remote's
-/// branches. Each is asked about first; done, the repo is fetched to
-/// follow it; refused, that's said.
+/// `b D` asks how to change the repo's default branch on GitHub: an
+/// existing branch, a new one, or the default renamed; which branch (or
+/// where a new one starts) is picked next, by typing. Your branch ahead of
+/// the remote's of its name is offered too, pushed first; a new one can
+/// start at any of yours, pushed as it. Each is asked about first; done,
+/// the repo is fetched to follow it; refused, that's said.
 #[test]
 fn the_default_branch_is_changed_on_the_forge_after_asking() {
     use argus_core::forge::DefaultChange;
-    let (sb, mut app) = setup_with("", |sb| commit(&sb.path("dev/feature"), "mine"));
+    let (sb, mut app) = setup_with("", |sb| {
+        let f = sb.path("dev/feature");
+        commit(&f, "mine");
+        git(&f, &["branch", "spike"]);
+    });
     let r = sb.path("dev/feature");
+    let mine = git(&r, &["rev-parse", "feat"]).trim().to_string();
     app.cursor = repo_row(&app, &r);
-    let open = |app: &mut App| -> Vec<String> {
-        assert!(app.act(Action::DefaultBranchMenu).is_empty());
-        match &app.mode {
-            Mode::Pick { labels, .. } => labels.clone(),
-            _ => panic!("no list"),
-        }
+    assert!(app.act(Action::DefaultBranchMenu).is_empty());
+    assert_eq!(
+        menu_items(&app),
+        [
+            "e existing branch…",
+            "n new branch…",
+            "r rename main… (GitHub moves its pull requests and protection)"
+        ]
+    );
+    let labels = |app: &App| match &app.mode {
+        Mode::Pick { labels, .. } => labels.clone(),
+        _ => panic!("no list"),
     };
-    let labels = open(&mut app);
-    assert_eq!(labels.len(), 3, "{labels:?}");
-    assert!(labels[0].starts_with("rename main"), "{labels:?}");
-    assert!(labels[1].starts_with("a new branch…"), "{labels:?}");
-    assert_eq!(labels[2], "make feat the default");
-    // another branch: asked, no leaves it
-    app.act(Action::PickBranch(2));
+    let pushed = |app: &mut App, path: PathBuf, op: Op, ok: bool| -> Vec<Effect> {
+        let outcome = match ok {
+            true => argus_core::ops::run(&path, &op),
+            false => argus_core::ops::OpOutcome {
+                success: false,
+                code: Some(1),
+                output: "rejected".into(),
+                duration: std::time::Duration::ZERO,
+            },
+        };
+        assert_eq!(outcome.success, ok, "{}", outcome.output);
+        app.on_msg(Msg::JobFinished {
+            path,
+            label: "push".into(),
+            op,
+            outcome,
+        })
+    };
+    let job = |fx: &[Effect]| match fx {
+        [Effect::Jobs(j)] => (j[0].path.clone(), j[0].op.clone()),
+        other => panic!("{other:?}"),
+    };
+    let named = |app: &mut App, name: &str| {
+        for c in name.chars() {
+            app.on_key(key(c));
+        }
+        app.on_key(code(KeyCode::Enter));
+    };
+
+    // an existing branch: picked from the remote's, yours ahead too
+    app.on_key(key('e'));
+    assert_eq!(
+        labels(&app),
+        [
+            "feat (yours, 1 ahead of origin/feat: pushed first)",
+            "origin/feat (as github.com has it, without your 1)",
+        ]
+    );
+    // the remote's: asked, no leaves it, yes asks the forge
+    app.act(Action::PickBranch(1));
     assert!(matches!(&app.mode, Mode::Confirm { question, .. }
         if question.contains("make feat the default branch of acme/feature")));
     assert!(app.on_key(key('n')).is_empty());
-    open(&mut app);
-    app.act(Action::PickBranch(2));
-    let use_ = DefaultChange::Use {
+    app.act(Action::DefaultExisting);
+    app.act(Action::PickBranch(1));
+    let use_feat = DefaultChange::Use {
         branch: "feat".into(),
     };
     match app.on_key(key('y')).as_slice() {
@@ -8908,23 +8954,22 @@ fn the_default_branch_is_changed_on_the_forge_after_asking() {
                 path, change, id, ..
             },
         ] => {
-            assert_eq!((path, change), (&r, &use_));
+            assert_eq!((path, change), (&r, &use_feat));
             assert_eq!((id.owner.as_str(), id.name.as_str()), ("acme", "feature"));
         }
         other => panic!("{other:?}"),
     }
-    // done: fetched to follow it
+    // done: fetched to follow it; refused: said, nothing run
     let fx = app.on_msg(Msg::DefaultChanged {
         path: r.clone(),
-        change: use_.clone(),
+        change: use_feat.clone(),
         result: Ok(()),
     });
     assert_eq!(job_ops(&fx), [Op::Fetch], "{fx:?}");
     app.running.clear();
-    // refused: said, nothing run
     let fx = app.on_msg(Msg::DefaultChanged {
         path: r.clone(),
-        change: use_,
+        change: use_feat.clone(),
         result: Err("HTTP 403: Must have admin rights".into()),
     });
     assert!(fx.is_empty());
@@ -8935,14 +8980,47 @@ fn the_default_branch_is_changed_on_the_forge_after_asking() {
             .0
             .contains("not changed: HTTP 403")
     );
-    // renamed: the name asked, then the question, saying what moves
-    open(&mut app);
-    app.act(Action::PickBranch(0));
-    assert!(matches!(app.mode, Mode::Input { .. }));
-    for c in "trunk".chars() {
-        app.on_key(key(c));
+    // yours: pushed, then made the default; a push that fails changes
+    // nothing
+    let yours = |app: &mut App| {
+        app.act(Action::DefaultExisting);
+        app.act(Action::PickBranch(0));
+        assert!(matches!(&app.mode, Mode::Confirm { question, .. }
+            if question.starts_with("Push feat to origin, then on github.com, make feat the default branch")));
+        job(&app.on_key(key('y')))
+    };
+    let (path, op) = yours(&mut app);
+    assert_eq!(
+        op,
+        Op::PushTo {
+            remote: "origin".into(),
+            branch: "feat".into()
+        }
+    );
+    let fx = pushed(&mut app, path, op, false);
+    assert!(
+        !fx.iter().any(|e| matches!(e, Effect::ChangeDefault { .. })),
+        "{fx:?}"
+    );
+    assert!(
+        app.message
+            .as_ref()
+            .unwrap()
+            .0
+            .contains("not changed: push failed")
+    );
+    app.running.clear();
+    let (path, op) = yours(&mut app);
+    match pushed(&mut app, path, op, true).as_slice() {
+        // (refreshed, as after any job)
+        [Effect::Refresh(_), Effect::ChangeDefault { change, .. }] => assert_eq!(change, &use_feat),
+        other => panic!("{other:?}"),
     }
-    app.on_key(code(KeyCode::Enter));
+    app.running.clear();
+
+    // renamed: the name asked, then the question, saying what moves
+    app.act(Action::DefaultRename);
+    named(&mut app, "trunk");
     assert!(matches!(&app.mode, Mode::Confirm { question, .. }
         if question.contains("rename the default branch main to trunk") && question.contains("pull requests")));
     match app.on_key(key('y')).as_slice() {
@@ -8955,36 +9033,91 @@ fn the_default_branch_is_changed_on_the_forge_after_asking() {
         ),
         other => panic!("{other:?}"),
     }
-    // a new one: where it starts picked from the remote's branches (what
-    // GitHub has), the current branch's first, saying how yours differs
-    open(&mut app);
+
+    // a new one: where it starts, your current branch first, then the
+    // remote's of it and the default, then your others; the forge creates
+    // it, after yours is pushed to its own name when the remote hasn't its
+    // commit (published when it isn't there at all)
+    app.act(Action::DefaultNew);
+    assert_eq!(
+        labels(&app),
+        [
+            "feat (yours, 1 ahead of origin/feat: pushed first)",
+            "origin/feat (your feat is 1 ahead)",
+            "origin/main",
+            "main (yours)",
+            "spike (yours, not on github.com: published first)",
+        ]
+    );
+    let create = |at: &str| DefaultChange::Create {
+        branch: "trunk".into(),
+        at: at.into(),
+    };
+    // the remote's: created there
     app.act(Action::PickBranch(1));
-    match &app.mode {
-        Mode::Pick { labels, .. } => assert_eq!(
-            labels,
-            &[
-                "origin/feat (your feat is 1 ahead: those commits aren't on github.com)",
-                "origin/main"
-            ]
-        ),
-        _ => panic!("no list"),
-    }
-    app.on_key(code(KeyCode::Enter));
-    for c in "trunk".chars() {
-        app.on_key(key(c));
-    }
-    app.on_key(code(KeyCode::Enter));
-    let at = git(&r, &["rev-parse", "origin/feat"]).trim().to_string();
+    named(&mut app, "trunk");
+    let theirs = git(&r, &["rev-parse", "origin/feat"]).trim().to_string();
     match app.on_key(key('y')).as_slice() {
-        [Effect::ChangeDefault { change, .. }] => assert_eq!(
-            change,
-            &DefaultChange::Create {
-                branch: "trunk".into(),
-                at
-            }
-        ),
+        [Effect::ChangeDefault { change, .. }] => assert_eq!(change, &create(&theirs)),
         other => panic!("{other:?}"),
     }
+    // yours, level: nothing to push
+    app.act(Action::DefaultNew);
+    app.act(Action::PickBranch(3));
+    named(&mut app, "trunk");
+    let main = git(&r, &["rev-parse", "main"]).trim().to_string();
+    match app.on_key(key('y')).as_slice() {
+        [Effect::ChangeDefault { change, .. }] => assert_eq!(change, &create(&main)),
+        other => panic!("{other:?}"),
+    }
+    // yours, ahead: pushed to its own name, then created at your commit
+    app.act(Action::DefaultNew);
+    app.act(Action::PickBranch(0));
+    named(&mut app, "trunk");
+    assert!(matches!(&app.mode, Mode::Confirm { question, .. }
+        if question.starts_with("Push feat to origin, then on github.com, create trunk at")));
+    let (path, op) = job(&app.on_key(key('y')));
+    assert_eq!(
+        op,
+        Op::PushTo {
+            remote: "origin".into(),
+            branch: "feat".into()
+        }
+    );
+    match pushed(&mut app, path, op, true).as_slice() {
+        [Effect::Refresh(_), Effect::ChangeDefault { change, .. }] => {
+            assert_eq!(change, &create(&mine))
+        }
+        other => panic!("{other:?}"),
+    }
+    let remote = sb.path("forge/acme/feature.git");
+    assert_eq!(
+        git(&remote, &["rev-parse", "feat"]).trim(),
+        mine,
+        "pushed to feat"
+    );
+    assert!(
+        git(&remote, &["branch", "--list", "trunk"])
+            .trim()
+            .is_empty(),
+        "trunk left to GitHub"
+    );
+    app.running.clear();
+    // yours, not there: published first
+    app.act(Action::DefaultNew);
+    app.act(Action::PickBranch(4));
+    named(&mut app, "trunk");
+    assert!(matches!(&app.mode, Mode::Confirm { question, .. }
+        if question.starts_with("Publish spike to origin, then on github.com, create trunk at")));
+    let (_, op) = job(&app.on_key(key('y')));
+    assert_eq!(
+        op,
+        Op::PushSetUpstream {
+            remote: "origin".into(),
+            branch: "spike".into()
+        }
+    );
+
     // a repo with no remote: nothing to change
     let (sb, mut app) = setup_with("", |sb| drop(sb.init("dev/local")));
     app.cursor = repo_row(&app, &sb.path("dev/local"));

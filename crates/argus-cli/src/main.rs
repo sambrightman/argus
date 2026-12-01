@@ -363,10 +363,15 @@ enum ForgeCmd {
         /// commit of `--from`.
         #[arg(long)]
         create: bool,
-        /// With `--create`: the remote's branch it starts at [default: the
-        /// current branch's on that remote, else the default branch].
+        /// With `--create`: where it starts: one of your branches (pushed
+        /// to its own name first when the remote hasn't its commit), or
+        /// the remote's (`origin/x`) [default: the current branch].
         #[arg(long, value_name = "BRANCH", requires = "create")]
         from: Option<String>,
+        /// Push your local NAME first when it's ahead of the remote's (not
+        /// behind), so the default has your commits.
+        #[arg(long, conflicts_with_all = ["rename", "create"])]
+        push: bool,
     },
     /// Log in to a GitHub host with gh (`gh auth login`), for argus to use
     /// its token: gh asks how.
@@ -646,13 +651,14 @@ fn run() -> Result<()> {
                     rename,
                     create,
                     from,
+                    push,
                 },
         } => {
             scan(&mut ws);
             let how = match (rename, create) {
                 (true, _) => DefaultHow::Rename,
                 (_, true) => DefaultHow::Create(from),
-                _ => DefaultHow::Use,
+                _ => DefaultHow::Use { push },
             };
             default_cmd(&ws, &name, &patterns, how, json, cli.yes)?;
         }
@@ -1013,7 +1019,10 @@ fn root_cmd(ctx: &Ctx, cmd: RootCmd, json: bool) -> Result<()> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum DefaultHow {
-    Use,
+    /// `push`: the local branch of the name first, when it's ahead.
+    Use {
+        push: bool,
+    },
     Rename,
     /// At the remote's branch named, else the current branch's there,
     /// else the default.
@@ -1026,7 +1035,14 @@ fn default_change(
     e: &argus_core::workspace::Entry,
     name: &str,
     how: &DefaultHow,
-) -> std::result::Result<argus_core::forge::DefaultChange, String> {
+) -> std::result::Result<
+    (
+        argus_core::forge::DefaultChange,
+        Option<argus_core::ops::Op>,
+        Option<String>,
+    ),
+    String,
+> {
     use argus_core::forge::DefaultChange;
     let s = e.status().ok_or("no status")?;
     let (Some(remote), Some(default)) = (&s.remote, &s.default_branch) else {
@@ -1043,36 +1059,85 @@ fn default_change(
             .find(|(n, _)| n == b)
             .map(|(_, at)| at.clone())
     };
-    Ok(match how {
-        DefaultHow::Use if tip(name).is_none() => {
-            return Err(format!(
-                "{remote} has no {name} here: fetch, or --create it"
-            ));
-        }
-        DefaultHow::Use => DefaultChange::Use {
+    // a local branch ahead of its same-named remote one (not behind):
+    // pushed first, it's where a new one can start
+    let ahead = |b: &str| {
+        let theirs = format!("{remote}/{b}");
+        s.branches.iter().find(|l| {
+            l.name == b
+                && l.upstream
+                    .as_ref()
+                    .is_some_and(|t| t.name == theirs && !t.gone && t.ahead > 0 && t.behind == 0)
+        })
+    };
+    let yours_ahead = ahead(name)
+        .and_then(|l| l.upstream.as_ref())
+        .map(|t| t.ahead);
+    if let (DefaultHow::Use { push: true }, Some(_)) = (how, yours_ahead) {
+        let push = argus_core::ops::Op::PushTo {
+            remote: remote.clone(),
             branch: name.into(),
-        },
-        DefaultHow::Rename => DefaultChange::Rename {
-            from: default.clone(),
-            to: name.into(),
-        },
-        DefaultHow::Create(from) => {
-            let prefix = format!("{remote}/");
-            let current = s
-                .upstream
-                .as_ref()
-                .and_then(|t| t.name.strip_prefix(&prefix));
-            let start = match from {
-                Some(f) => f.strip_prefix(&prefix).unwrap_or(f),
-                None => current.filter(|c| tip(c).is_some()).unwrap_or(default),
-            };
-            DefaultChange::Create {
-                branch: name.into(),
-                at: tip(start)
-                    .ok_or_else(|| format!("{remote}/{start} isn't here: fetch first"))?,
+        };
+        let change = DefaultChange::Use {
+            branch: name.into(),
+        };
+        return Ok((change, Some(push), None));
+    }
+    Ok((
+        match how {
+            DefaultHow::Use { .. } if tip(name).is_none() => {
+                return Err(format!(
+                    "{remote} has no {name} here: fetch, or --create it"
+                ));
             }
-        }
-    })
+            DefaultHow::Use { .. } => DefaultChange::Use {
+                branch: name.into(),
+            },
+            DefaultHow::Rename => DefaultChange::Rename {
+                from: default.clone(),
+                to: name.into(),
+            },
+            DefaultHow::Create(from) => {
+                let prefix = format!("{remote}/");
+                // yours (its commit pushed to its own name first when the
+                // remote hasn't it), or the remote's: the forge creates it
+                // there. `origin/x` is the remote's, a bare name yours if
+                // you have it
+                let current = match &s.head {
+                    argus_core::status::Head::Branch(b) => Some(b.as_str()),
+                    _ => None,
+                };
+                let local = |b: &str| s.branches.iter().find(|l| l.name == b);
+                let start = from.as_deref().or(current).unwrap_or(default);
+                match start.strip_prefix(&prefix) {
+                    None if let Some(l) = local(start) => {
+                        let push = argus_core::ops::push_first(l, remote)?;
+                        let change = DefaultChange::Create {
+                            branch: name.into(),
+                            at: l.tip.clone(),
+                        };
+                        return Ok((change, push, None));
+                    }
+                    theirs => {
+                        let b = theirs.unwrap_or(start);
+                        DefaultChange::Create {
+                            branch: name.into(),
+                            at: tip(b)
+                                .ok_or_else(|| format!("{remote}/{b} isn't here: fetch first"))?,
+                        }
+                    }
+                }
+            }
+        },
+        None,
+        // GitHub's as it is: said, with how to have yours
+        match (how, yours_ahead) {
+            (DefaultHow::Use { push: false }, Some(n)) => Some(format!(
+                "as {remote} has it: your {name}'s {n} commit(s) ahead aren't pushed (--push to)"
+            )),
+            _ => None,
+        },
+    ))
 }
 
 /// `argus forge default`: the changes planned, asked about, then made on
@@ -1097,7 +1162,9 @@ fn default_cmd(
             continue;
         };
         match default_change(e, name, &how) {
-            Ok(change) => planned.push((repo, e.path.clone(), id.clone(), change)),
+            Ok((change, push, note)) => {
+                planned.push((repo, e.path.clone(), id.clone(), change, push, note))
+            }
             Err(why) => eprintln!("{repo}: left out: {why}"),
         }
     }
@@ -1105,8 +1172,13 @@ fn default_cmd(
         bail!("nothing to change");
     }
     if !yes {
-        for (repo, _, id, change) in &planned {
-            eprintln!("  {repo}: on {}, {}", id.host, change.label());
+        for (repo, _, id, change, push, note) in &planned {
+            let first = match push {
+                Some(op) => format!("{}, then ", op.label()),
+                None => String::new(),
+            };
+            let note = note.as_ref().map(|n| format!(" ({n})")).unwrap_or_default();
+            eprintln!("  {repo}: {first}on {}, {}{note}", id.host, change.label());
         }
     }
     confirm(
@@ -1119,9 +1191,25 @@ fn default_cmd(
     let mut clients = pull::Clients::default();
     let mut records = vec![];
     let mut failed = false;
-    for (repo, path, id, change) in planned {
+    for (repo, path, id, change, push, _) in planned {
+        let pushed = match &push {
+            Some(op) => {
+                let o = argus_core::ops::run(&path, op);
+                match o.success {
+                    true => Ok(()),
+                    false => Err(format!(
+                        "{} failed, so nothing changed: {}",
+                        op.label(),
+                        o.output
+                    )),
+                }
+            }
+            None => Ok(()),
+        };
         let client = clients.get(forge_factory(), "github", &id.host);
-        let done = client.and_then(|f| f.change_default(&id, &change).map_err(|e| e.to_string()));
+        let done = pushed.and_then(|()| {
+            client.and_then(|f| f.change_default(&id, &change).map_err(|e| e.to_string()))
+        });
         // followed at once: the clone's default is the forge's again
         let fetched = done
             .is_ok()

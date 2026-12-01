@@ -608,6 +608,34 @@ mod duration_ms {
     }
 }
 
+/// How your branch `b` gets to `remote` before something on the forge
+/// starts at its commit: `None` when the remote has that commit already
+/// (level with or behind its branch of the name); pushed to its own name
+/// when ahead of it (or it's gone from there); published (`push -u`) when
+/// it has no upstream; refused when pushing would need force (ahead and
+/// behind).
+pub fn push_first(b: &crate::status::BranchInfo, remote: &str) -> Result<Option<Op>, String> {
+    let theirs = format!("{remote}/{}", b.name);
+    let push = || Op::PushTo {
+        remote: remote.into(),
+        branch: b.name.clone(),
+    };
+    match &b.upstream {
+        None => Ok(Some(Op::PushSetUpstream {
+            remote: remote.into(),
+            branch: b.name.clone(),
+        })),
+        Some(t) if t.name != theirs => Ok(Some(push())),
+        Some(t) if t.gone => Ok(Some(push())),
+        Some(t) if t.ahead > 0 && t.behind > 0 => Err(format!(
+            "{} is {} ahead and {} behind {theirs}: pushing it would need force",
+            b.name, t.ahead, t.behind
+        )),
+        Some(t) if t.ahead > 0 => Ok(Some(push())),
+        Some(_) => Ok(None),
+    }
+}
+
 /// Run `op` in `dir` (for clone: the parent of `dest` is created and used).
 /// `args` then `--` and the paths, so none can be taken as an option.
 fn with_paths(mut args: Vec<String>, paths: &[String]) -> Vec<String> {
