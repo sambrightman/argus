@@ -3,9 +3,10 @@
 //! remote no longer has is recorded, to show and to prune when asked.
 
 use argus_core::attention::{Issue, issues};
+use argus_core::fix::simulate;
 use argus_core::fix::{FixKind, plan};
 use argus_core::ops::{Op, run};
-use argus_core::remotes::Moved;
+use argus_core::remotes::{self, Moved};
 use argus_core::status::{Head, RepoStatus, StatusOptions, status};
 use argus_core::testkit::{Sandbox, commit, git};
 use pretty_assertions::assert_eq;
@@ -121,6 +122,8 @@ fn remote_branches_gone_are_found_by_a_fetch_and_pruned_when_asked() {
         }
     );
     assert!(FixKind::PruneRemoteRefs.needs_confirmation());
+    let predicted = simulate(&s, &f);
+    assert!(predicted.stale_remote_refs.is_empty());
     let o = run(&r, &f.op);
     assert!(o.success, "{}", o.output);
     let refs = git(&r, &["for-each-ref", "--format=%(refname)", "refs/remotes"]);
@@ -192,6 +195,7 @@ fn the_old_defaults_branch_can_be_renamed_to_the_new_one() {
         }
     );
     assert!(!FixKind::RenameToDefault.manual());
+    let predicted = simulate(&s, &f);
     assert!(
         !argus_core::config::FixConfig::default()
             .auto
@@ -199,8 +203,21 @@ fn the_old_defaults_branch_can_be_renamed_to_the_new_one() {
     );
     let o = run(&r, &f.op);
     assert!(o.success, "{}", o.output);
+    assert!(!o.output.contains("failed"), "{}", o.output);
     assert_eq!(branches(&r), "trunk origin/trunk");
     let s = st(&r);
+    // as predicted
+    assert_eq!(predicted.head, s.head);
+    let names = |s: &RepoStatus| -> Vec<(String, Option<String>, Option<bool>)> {
+        (s.branches.iter())
+            .map(|b| {
+                let t = b.upstream.as_ref();
+                (b.name.clone(), t.map(|t| t.name.clone()), t.map(|t| t.gone))
+            })
+            .collect()
+    };
+    assert_eq!(names(&predicted), names(&s));
+    assert_eq!(predicted.default_moved, None);
     assert_eq!(s.head, Head::Branch("trunk".into()));
     assert!(s.on_default());
     assert_eq!(
@@ -220,4 +237,93 @@ fn the_old_defaults_branch_can_be_renamed_to_the_new_one() {
     fetch(&r);
     git(&r, &["branch", "-u", "origin/trunk", "main"]);
     assert!(!kinds(&st(&r)).contains(&FixKind::RenameToDefault));
+}
+
+/// A rename whose upstream can't be set says so, the branch renamed.
+#[test]
+fn a_rename_whose_upstream_cant_be_set_says_so() {
+    let (_sb, r) = renamed_upstream();
+    let o = run(
+        &r,
+        &Op::RenameBranch {
+            from: "main".into(),
+            to: "trunk".into(),
+            upstream: "origin/nope".into(),
+        },
+    );
+    assert!(!o.success);
+    assert!(
+        o.output
+            .starts_with("renamed, but setting its upstream failed:"),
+        "{}",
+        o.output
+    );
+    assert_eq!(branches(&r), "trunk origin/main");
+}
+
+/// Either prune setting, for the remote or for all, means the fetch
+/// prunes, so nothing's asked beside it.
+#[test]
+fn either_prune_setting_skips_the_dry_run() {
+    let (_sb, r) = renamed_upstream();
+    assert_eq!(
+        remotes::plan(&r).unwrap().prune_dry_run.as_deref(),
+        Some("origin")
+    );
+    for key in ["remote.origin.prune", "fetch.prune"] {
+        let (_sb, r) = renamed_upstream();
+        git(&r, &["config", key, "true"]);
+        assert_eq!(remotes::plan(&r).unwrap().prune_dry_run, None, "{key}");
+    }
+}
+
+/// A head move replaces what was recorded for its remote only: another
+/// remote's stays.
+#[test]
+fn a_head_move_keeps_another_remotes_in_the_record() {
+    let (_sb, r) = renamed_upstream();
+    let common = r.join(".git");
+    std::fs::create_dir_all(common.join("argus")).unwrap();
+    std::fs::write(
+        common.join(remotes::RECORD),
+        "moved up master main\nmoved origin old main\n",
+    )
+    .unwrap();
+    fetch(&r);
+    let moved = remotes::read(&common).moved;
+    assert_eq!(
+        moved,
+        [
+            Moved {
+                remote: "up".into(),
+                from: "master".into(),
+                to: "main".into(),
+            },
+            Moved {
+                remote: "origin".into(),
+                from: "main".into(),
+                to: "trunk".into(),
+            },
+        ]
+    );
+}
+
+/// The row says how many remote branches are gone, as a warning.
+#[test]
+fn the_row_counts_remote_branches_gone() {
+    use argus_core::badges;
+    use argus_core::icons::UNICODE;
+    use argus_core::{Config, State, Workspace};
+    let (sb, r) = renamed_upstream();
+    fetch(&r);
+    let cfg = format!("roots = ['{}']", sb.path("dev").display());
+    let mut ws = Workspace::new(Config::parse(&cfg).unwrap(), State::default()).unwrap();
+    ws.scan();
+    let e = ws.entries.iter().find(|e| e.path == r).unwrap();
+    let want = format!("{}1", UNICODE.stale_remote_refs);
+    let b = badges::state(e, &UNICODE)
+        .into_iter()
+        .find(|b| b.text == want)
+        .unwrap_or_else(|| panic!("no {want}"));
+    assert_eq!(b.role, badges::Role::Warning);
 }

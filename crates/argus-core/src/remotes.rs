@@ -73,22 +73,22 @@ pub fn read(common_dir: &Path) -> Record {
         .unwrap_or_default()
 }
 
-/// Writes `r`, or removes the record when it holds nothing.
-fn write(common_dir: &Path, r: &Record) -> std::io::Result<()> {
+/// Writes `r`, or removes the record when it holds nothing. What's in it
+/// is only shown, so a record that can't be written (or removed) leaves
+/// things as they'd be without one: nothing is said.
+fn write(common_dir: &Path, r: &Record) {
     let path = record_path(common_dir);
     let text = r.text();
     if text.is_empty() {
-        return match std::fs::remove_file(&path) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
-        };
-    }
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+        let _ = std::fs::remove_file(&path);
+        return;
     }
     let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, &path)
+    let _ = path
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| std::fs::write(&tmp, text))
+        .and_then(|()| std::fs::rename(&tmp, &path));
 }
 
 /// What a fetch in a repo is to do, from its config: which remotes' HEAD
@@ -225,9 +225,7 @@ pub fn fetching<T>(cwd: &Path, plan: &Plan, fetch: impl FnOnce() -> T) -> T {
         }
     }
     if changed {
-        // (only shown: a record that can't be written leaves things as
-        // they'd be without one)
-        let _ = write(&plan.common_dir, &record);
+        write(&plan.common_dir, &record);
     }
     outcome
 }

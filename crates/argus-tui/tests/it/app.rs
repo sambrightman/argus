@@ -13882,3 +13882,183 @@ fn a_status_finding_files_stale_refreshes_that_repos_index_alone() {
         "{fx:?}"
     );
 }
+
+/// How each of your branches stands, in `b D`'s lists: yours of a name is
+/// offered as the existing branch only when it's ahead of the remote's of
+/// that name and not behind; as where a new one starts, each says what
+/// gets its commit there first (one that would need force isn't offered).
+#[test]
+fn the_default_branch_lists_say_how_each_of_yours_stands() {
+    let (sb, mut app) = setup_with("", |sb| {
+        let f = sb.path("dev/feature");
+        let bare = sb.path("forge/acme/feature.git");
+        let run = |args: &[&str]| drop(git(&f, args));
+        // level with the remote's
+        run(&["branch", "level", "feat"]);
+        run(&["push", "-q", "-u", "origin", "level"]);
+        // ahead and behind: would need force
+        run(&["switch", "-q", "-c", "diverged", "feat"]);
+        commit(&f, "d1");
+        run(&["push", "-q", "-u", "origin", "diverged"]);
+        run(&["reset", "-q", "--hard", "HEAD~1"]);
+        commit(&f, "d2");
+        // behind
+        run(&["switch", "-q", "-c", "behind", "feat"]);
+        commit(&f, "b1");
+        run(&["push", "-q", "-u", "origin", "behind"]);
+        run(&["reset", "-q", "--hard", "HEAD~1"]);
+        // tracking the remote's level under another name: level, and ahead
+        run(&["branch", "alias", "level"]);
+        run(&["branch", "-q", "-u", "origin/level", "alias"]);
+        run(&["switch", "-q", "-c", "elsewhere", "level"]);
+        run(&["branch", "-q", "-u", "origin/level", "elsewhere"]);
+        commit(&f, "e1");
+        // its remote branch gone
+        run(&["branch", "gone", "feat"]);
+        run(&["push", "-q", "-u", "origin", "gone"]);
+        git(&bare, &["branch", "-D", "gone"]);
+        run(&["fetch", "-q", "--prune"]);
+        run(&["switch", "-q", "feat"]);
+    });
+    let r = sb.path("dev/feature");
+    app.cursor = repo_row(&app, &r);
+    let labels = |app: &App| match &app.mode {
+        Mode::Pick { labels, .. } => labels.clone(),
+        _ => panic!("no list"),
+    };
+    // none ahead and not behind under its own name: the remote's alone
+    app.act(Action::DefaultExisting);
+    assert_eq!(
+        labels(&app),
+        [
+            "origin/behind",
+            "origin/diverged",
+            "origin/feat",
+            "origin/level"
+        ]
+    );
+    // picking past the list does nothing (as when the list is typed
+    // down to nothing)
+    let n = labels(&app).len();
+    assert!(app.act(Action::PickBranch(n)).is_empty());
+
+    app.act(Action::DefaultNew);
+    let new = labels(&app);
+    for want in [
+        "feat (yours)",
+        "level (yours)",
+        "behind (yours, 1 behind origin/behind)",
+        "alias (yours: pushed to origin first)",
+        "elsewhere (yours: pushed to origin first)",
+        "gone (yours, gone from github.com: pushed first)",
+    ] {
+        assert!(new.iter().any(|l| l == want), "{want}: {new:?}");
+    }
+    assert!(!new.iter().any(|l| l.starts_with("diverged (")), "{new:?}");
+    let n = new.len();
+    assert!(app.act(Action::PickBranch(n)).is_empty());
+    // and where `b c` starts
+    app.act(Action::NewBranch);
+    let n = labels(&app).len();
+    assert!(app.act(Action::PickBranch(n)).is_empty());
+}
+
+/// Moving pull requests is asked about only when the old default is known
+/// and isn't the new one; the question lists five, then how many more.
+#[test]
+fn moving_pull_requests_is_asked_only_when_theres_an_old_default() {
+    use argus_core::forge::{DefaultChange, OpenPull};
+    let (sb, mut app) = setup("");
+    let r = sb.path("dev/feature");
+    app.cursor = repo_row(&app, &r);
+    let feat = DefaultChange::Use {
+        branch: "feat".into(),
+    };
+    for was in ["", "feat"] {
+        let fx = app.on_msg(Msg::DefaultChanged {
+            path: r.clone(),
+            change: feat.clone(),
+            was: was.into(),
+            result: Ok(()),
+        });
+        assert!(
+            !fx.iter().any(|e| matches!(e, Effect::PullsInto { .. })),
+            "{was:?}: {fx:?}"
+        );
+        app.running.clear();
+    }
+    let pulls = |n: u64| -> Vec<OpenPull> {
+        (1..=n)
+            .map(|number| OpenPull {
+                number,
+                title: format!("P{number}"),
+                head: format!("b{number}"),
+                author: "ann".into(),
+                draft: false,
+                url: "u".into(),
+            })
+            .collect()
+    };
+    let asked = |app: &mut App, n: u64| {
+        app.on_msg(Msg::PullsInto {
+            path: r.clone(),
+            was: "main".into(),
+            to: "feat".into(),
+            pulls: Ok(pulls(n)),
+        });
+        let q = match &app.mode {
+            Mode::Confirm { question, .. } => question.clone(),
+            _ => panic!("not asked: {:?}", app.message),
+        };
+        app.on_key(key('n'));
+        q
+    };
+    let five = asked(&mut app, 5);
+    assert!(five.ends_with("#5 P5 (b5, by ann)"), "{five}");
+    let six = asked(&mut app, 6);
+    assert!(six.ends_with("#5 P5 (b5, by ann); and 1 more"), "{six}");
+    assert!(!six.contains("#6"), "{six}");
+}
+
+/// Pruning with nothing to prune says so, asking nothing.
+#[test]
+fn pruning_with_nothing_gone_says_so() {
+    use argus_core::fix::FixKind;
+    let (sb, mut app) = setup("");
+    app.cursor = repo_row(&app, &sb.path("dev/clean"));
+    assert!(
+        app.act(Action::ApplyFix(FixKind::PruneRemoteRefs))
+            .is_empty()
+    );
+    assert!(matches!(app.mode, Mode::Normal));
+    assert!(
+        app.message
+            .as_ref()
+            .unwrap()
+            .0
+            .contains("no remote branches to prune"),
+        "{:?}",
+        app.message
+    );
+}
+
+/// Renaming the default asks for the new name, saying which it renames.
+#[test]
+fn renaming_the_default_asks_its_new_name() {
+    let (sb, mut app) = setup("");
+    app.cursor = repo_row(&app, &sb.path("dev/feature"));
+    app.act(Action::DefaultRename);
+    let screen = render(&mut app, 100, 20);
+    assert!(
+        screen.contains("rename the default branch main on the forge to:"),
+        "{screen}"
+    );
+    app.on_key(code(KeyCode::Esc));
+    app.act(Action::DefaultNew);
+    app.act(Action::PickBranch(0));
+    let screen = render(&mut app, 100, 20);
+    assert!(
+        screen.contains("the new default branch's name:"),
+        "{screen}"
+    );
+}

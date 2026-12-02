@@ -2923,7 +2923,8 @@ impl App {
             let theirs = format!("{remote}/{b}");
             let ahead = s.branches.iter().find_map(|l| {
                 let t = l.upstream.as_ref()?;
-                let ok = l.name == b && t.name == theirs && !t.gone && t.ahead > 0 && t.behind == 0;
+                // (listed by the remote, so not gone)
+                let ok = l.name == b && t.name == theirs && t.ahead > 0 && t.behind == 0;
                 ok.then_some(t.ahead)
             });
             match ahead {
@@ -3075,7 +3076,6 @@ impl App {
             argus_core::status::Head::Branch(b) => Some(b.clone()),
             _ => None,
         };
-        // yours, with how it stands against the remote's of its name
         // yours, with how it stands against the remote's of its name and
         // what gets its commit there first; one that would need force to
         // push isn't offered
@@ -3087,7 +3087,8 @@ impl App {
                     format!(", not on {host}: published first")
                 }
                 (Some(_), Some(t)) if t.gone => format!(", gone from {host}: pushed first"),
-                (Some(_), Some(t)) if t.ahead > 0 => {
+                // (its own name, not gone: pushed because it's ahead)
+                (Some(_), Some(t)) if t.name == format!("{remote}/{}", l.name) => {
                     format!(", {} ahead of {}: pushed first", t.ahead, t.name)
                 }
                 (Some(_), _) => format!(": pushed to {remote} first"),

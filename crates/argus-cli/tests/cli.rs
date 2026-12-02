@@ -2611,7 +2611,9 @@ fn fake_api(body: &'static str) -> (String, std::sync::mpsc::Receiver<String>) {
 }
 
 /// The same, answering by path: the first route whose path the request's
-/// starts with, else 404.
+/// starts with, else 404. A route can name the method first (`"PATCH
+/// /repos/…"`), end in `$` to match the whole path, and answer with
+/// another status by starting its body with it (`"!403 {…}"`).
 fn fake_api_routes(
     routes: Vec<(&'static str, String)>,
 ) -> (String, std::sync::mpsc::Receiver<String>) {
@@ -2647,11 +2649,32 @@ fn fake_api_routes(
                 }
             }
             let request = String::from_utf8_lossy(&got).to_string();
+            let method = request.split(' ').next().unwrap_or_default().to_string();
             let path = request.split(' ').nth(1).unwrap_or_default().to_string();
             let _ = tx.send(request);
-            let (status, body) = match routes.iter().find(|(p, _)| path.starts_with(p)) {
-                Some((_, body)) => ("200 OK", body.clone()),
-                None => ("404 Not Found", r#"{"message":"Not Found"}"#.to_string()),
+            let matches = |route: &str| {
+                let route = match route.split_once(' ') {
+                    Some((m, rest)) if m == method => rest,
+                    Some(_) => return false,
+                    None => route,
+                };
+                match route.strip_suffix('$') {
+                    Some(whole) => path == whole,
+                    None => path.starts_with(route),
+                }
+            };
+            let (status, body) = match routes.iter().find(|(p, _)| matches(p)) {
+                Some((_, body)) => match body.strip_prefix('!') {
+                    Some(rest) => {
+                        let (code, body) = rest.split_once(' ').unwrap();
+                        (format!("{code} Refused"), body.to_string())
+                    }
+                    None => ("200 OK".to_string(), body.clone()),
+                },
+                None => (
+                    "404 Not Found".to_string(),
+                    r#"{"message":"Not Found"}"#.to_string(),
+                ),
             };
             let _ = write!(
                 s,
@@ -3364,4 +3387,148 @@ fn forge_default_says_when_pull_requests_couldnt_be_listed() {
         written[0].starts_with("PATCH /repos/acme/feature "),
         "{written:?}"
     );
+}
+
+/// `--rename` renames the default on GitHub (nothing pushed, the pull
+/// requests not looked for: GitHub moves them itself); with none open
+/// the plan says nothing of them.
+#[test]
+fn forge_default_rename_renames_it_and_doesnt_look_for_pull_requests() {
+    let sb = Sandbox::new();
+    three(&sb);
+    let (base, requests) = fake_api_routes(vec![
+        (
+            "GET /repos/acme/feature$",
+            r#"{"default_branch":"main"}"#.to_string(),
+        ),
+        ("GET /repos/acme/feature/pulls", "[]".to_string()),
+        ("", "{}".to_string()),
+    ]);
+    let run = |args: &[&str]| {
+        argus(&sb)
+            .env("ARGUS_GITHUB_API", &base)
+            .env("GH_TOKEN", "tok")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    // none open: the plan doesn't mention them
+    let o = run(&["forge", "default", "feat", "acme/feature"]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("make feat the default branch\n"), "{err}");
+    assert!(!err.contains("pull request"), "{err}");
+    let _: Vec<String> = requests.try_iter().collect();
+    let o = run(&[
+        "forge",
+        "default",
+        "trunk",
+        "acme/feature",
+        "--rename",
+        "--yes",
+    ]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let sent: Vec<String> = requests.try_iter().collect();
+    assert!(!sent.iter().any(|r| r.contains("/pulls")), "{sent:?}");
+    let written: Vec<&String> = sent.iter().filter(|r| !r.starts_with("GET ")).collect();
+    assert_eq!(written.len(), 1, "{sent:?}");
+    assert!(
+        written[0].starts_with("POST /repos/acme/feature/branches/main/rename ")
+            && written[0].ends_with(r#"{"new_name":"trunk"}"#),
+        "{written:?}"
+    );
+}
+
+/// A change GitHub refuses, or a pull request it won't move, fails the
+/// command; the others are still done and said.
+#[test]
+fn forge_default_fails_when_github_refuses_a_change_or_a_move() {
+    let sb = Sandbox::new();
+    three(&sb);
+    let pulls = r#"[
+        {"number":7,"title":"Fix","html_url":"u","draft":false,
+         "user":{"login":"ann"},"head":{"ref":"fix","repo":{"owner":{"login":"acme"}}}},
+        {"number":9,"title":"Spike","html_url":"u","draft":false,
+         "user":{"login":"bob"},"head":{"ref":"spike","repo":{"owner":{"login":"acme"}}}}
+    ]"#;
+    let run = |routes: Vec<(&'static str, String)>| {
+        let (base, _requests) = fake_api_routes(routes);
+        argus(&sb)
+            .env("ARGUS_GITHUB_API", &base)
+            .env("GH_TOKEN", "tok")
+            .args([
+                "forge",
+                "default",
+                "feat",
+                "acme/feature",
+                "--move-pulls",
+                "--yes",
+            ])
+            .output()
+            .unwrap()
+    };
+    let refused = r#"!403 {"message":"Must have admin rights"}"#.to_string();
+    // the default refused
+    let o = run(vec![
+        ("GET /repos/acme/feature/pulls", "[]".to_string()),
+        ("PATCH /repos/acme/feature$", refused.clone()),
+        ("", "{}".to_string()),
+    ]);
+    assert!(!o.status.success());
+    let all = format!(
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(all.contains("Must have admin rights"), "{all}");
+    // the default changed, one move refused
+    let o = run(vec![
+        ("GET /repos/acme/feature/pulls", pulls.to_string()),
+        ("PATCH /repos/acme/feature/pulls/9", refused),
+        ("", "{}".to_string()),
+    ]);
+    assert!(!o.status.success());
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(out.contains("moved #7 into feat"), "{out}");
+    // all done: success
+    let o = run(vec![
+        ("GET /repos/acme/feature/pulls", pulls.to_string()),
+        ("", "{}".to_string()),
+    ]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+}
+
+/// `argus forge login` runs gh's login for the host, and fails as it does.
+#[test]
+fn forge_login_runs_ghs_login_and_fails_as_it_does() {
+    let sb = Sandbox::new();
+    let bin = sb.path("fake-bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let gh = bin.join("gh");
+    std::fs::write(
+        &gh,
+        format!(
+            "#!/bin/sh\necho \"$@\" > {}\nexit \"${{FAKE_GH_EXIT:-0}}\"\n",
+            sb.path("gh-args").display()
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let login = |exit: &str| {
+        argus(&sb)
+            .env("PATH", &path)
+            .env("FAKE_GH_EXIT", exit)
+            .env_remove("GH_TOKEN")
+            .env_remove("GITHUB_TOKEN")
+            .env_remove("GH_ENTERPRISE_TOKEN")
+            .args(["forge", "login", "--host", "ghe.example.com"])
+            .assert()
+    };
+    login("0").success();
+    let args = std::fs::read_to_string(sb.path("gh-args")).unwrap();
+    assert_eq!(args.trim(), "auth login --hostname ghe.example.com");
+    login("1").failure().stderr(predicate::str::contains(
+        "gh auth login --hostname ghe.example.com failed",
+    ));
 }

@@ -581,3 +581,85 @@ mod tests {
         assert_eq!(ask(), ["b", "a", "c"]);
     }
 }
+
+#[cfg(test)]
+mod default_tests {
+    use super::*;
+
+    #[test]
+    fn a_default_change_says_what_it_does_and_which_branch_is_the_default_after() {
+        let use_ = DefaultChange::Use {
+            branch: "feat".into(),
+        };
+        let rename = DefaultChange::Rename {
+            from: "main".into(),
+            to: "trunk".into(),
+        };
+        let create = DefaultChange::Create {
+            branch: "next".into(),
+            at: "0123456789abcdef".into(),
+        };
+        assert_eq!(
+            [use_.branch(), rename.branch(), create.branch()],
+            ["feat", "trunk", "next"]
+        );
+        assert_eq!(use_.label(), "make feat the default branch");
+        assert_eq!(rename.label(), "rename the default branch main to trunk");
+        assert_eq!(
+            create.label(),
+            "create next at 0123456 and make it the default branch"
+        );
+    }
+
+    #[test]
+    fn an_open_pull_request_line_says_its_branch_author_and_draft() {
+        let mut p = OpenPull {
+            number: 7,
+            title: "Fix it".into(),
+            head: "ann:fix".into(),
+            author: "ann".into(),
+            draft: false,
+            url: "u".into(),
+        };
+        assert_eq!(p.line(), "#7 Fix it (ann:fix, by ann)");
+        p.draft = true;
+        assert_eq!(p.line(), "#7 Fix it (ann:fix, by ann, draft)");
+    }
+
+    /// A kind of forge that can't change a default or move a pull request
+    /// says so, rather than seeming to.
+    #[test]
+    fn a_forge_that_cant_change_a_default_or_move_a_pull_request_says_so() {
+        struct Plain;
+        impl Forge for Plain {
+            fn kind(&self) -> &str {
+                "plain"
+            }
+            fn host(&self) -> &str {
+                "h"
+            }
+            fn list(&self, _: &str, _: Option<&str>) -> Result<Vec<RemoteRepo>, ForgeError> {
+                Ok(vec![])
+            }
+        }
+        let id = RepoId {
+            host: "h".into(),
+            owner: "o".into(),
+            name: "n".into(),
+        };
+        let change = DefaultChange::Use { branch: "b".into() };
+        let said = |r: Result<(), ForgeError>| match r {
+            Err(ForgeError::Other(m)) => m,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            said(Plain.change_default(&id, &change)),
+            "plain can't change a default branch"
+        );
+        assert_eq!(
+            said(Plain.retarget_pull(&id, 7, "b")),
+            "plain can't move a pull request"
+        );
+        assert!(Plain.open_pulls_into(&id, "b").unwrap().is_empty());
+    }
+}
