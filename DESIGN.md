@@ -450,7 +450,9 @@ Two findings:
     checkout reports them (they're shared, as branches are).
   * `rename-to-default`: after an argus fetch saw the remote's HEAD move
     (`master` → `main`), the old default's branch, still tracking
-    `origin/master`, with no local `main` → `git branch --move` and
+    `origin/master`, which the remote no longer has (gone, or found gone
+    beside the fetch: a rename, not another branch made the default),
+    with no local `main` → `git branch --move` and
     `--set-upstream-to=origin/main`. Not destructive, but only when
     chosen (not in the default `[fix] auto`): switching is the usual way.
   * `prune-worktrees`: records of linked worktrees whose folder was

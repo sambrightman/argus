@@ -237,6 +237,43 @@ fn the_old_defaults_branch_can_be_renamed_to_the_new_one() {
     fetch(&r);
     git(&r, &["branch", "-u", "origin/trunk", "main"]);
     assert!(!kinds(&st(&r)).contains(&FixKind::RenameToDefault));
+    // pruned since: still offered (its upstream gone)
+    let (_sb, r) = renamed_upstream();
+    fetch(&r);
+    git(&r, &["remote", "prune", "origin"]);
+    let s = st(&r);
+    assert!(s.stale_remote_refs.is_empty());
+    assert!(kinds(&s).contains(&FixKind::RenameToDefault));
+}
+
+/// Another branch made the default, the old one still on the remote
+/// (an existing branch, or one created for it): not a rename, so your old
+/// default's branch isn't offered the new name; switching is.
+#[test]
+fn the_old_defaults_branch_isnt_renamed_when_the_remote_still_has_it() {
+    for fetched_before in [true, false] {
+        let sb = Sandbox::new();
+        let bare = sb.remote("acme", "w");
+        let r = sb.clone_as_github("acme", "w", "dev/w");
+        git(&bare, &["branch", "next", "main"]);
+        if fetched_before {
+            fetch(&r);
+        }
+        git(&bare, &["symbolic-ref", "HEAD", "refs/heads/next"]);
+        fetch(&r);
+        let s = st(&r);
+        assert_eq!(s.default_branch.as_deref(), Some("next"));
+        assert!(s.default_moved.is_some(), "{fetched_before}");
+        let k = kinds(&s);
+        assert!(
+            !k.contains(&FixKind::RenameToDefault),
+            "{fetched_before}: {k:?}"
+        );
+        assert!(
+            k.contains(&FixKind::SwitchDefault),
+            "{fetched_before}: {k:?}"
+        );
+    }
 }
 
 /// A rename whose upstream can't be set says so, the branch renamed.

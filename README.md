@@ -449,8 +449,10 @@ Nothing is offered during a conflict.
   `master` is then off the default, and `switch-default` offers `git switch
   main` (creating it from `origin/main` if need be). `rename-to-default`
   (`x n`, only when chosen) instead renames your `master` to `main`,
-  tracking `origin/main`, when there's no local `main`: for work on
-  `master` you'd rather keep under the new name. Once `origin/master` is
+  tracking `origin/main`, when there's no local `main` and the remote no
+  longer has `master` (it was renamed): for work on `master` you'd rather
+  keep under the new name. Another branch made the default, with
+  `master` still there, isn't a rename: only switching is offered. Once `origin/master` is
   pruned, `delete-branches` offers to delete a `master` left behind.
 * **`stash-pop`** pops the newest stash into a work tree with no tracked
   changes, after a trial merge (`git merge-tree`) says it applies without

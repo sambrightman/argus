@@ -501,14 +501,19 @@ pub fn plan(s: &RepoStatus, stash: &StashConfig) -> Vec<Fix> {
         }
     }
 
+    // only for a rename: the old default gone from the remote (pruned, or
+    // found gone beside the fetch). Still there, the new default is
+    // another line of work, which switch-default checks out.
     if let Some(m) = &s.default_moved
         && !s.linked_worktree
         && !s.branches.iter().any(|b| b.name == m.to)
         && let Some(b) = s.branches.iter().find(|b| {
+            let old = format!("{}/{}", m.remote, m.from);
             b.name == m.from
-                && b.upstream
-                    .as_ref()
-                    .is_some_and(|t| t.name == format!("{}/{}", m.remote, m.from))
+                && b.upstream.as_ref().is_some_and(|t| {
+                    t.name == old
+                        && (t.gone || s.stale_remote_refs.contains(&format!("refs/remotes/{old}")))
+                })
         })
     {
         v.push(Fix {
