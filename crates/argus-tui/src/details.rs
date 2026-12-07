@@ -361,7 +361,7 @@ pub(crate) fn ago(t: jiff::Timestamp) -> String {
 
 /// How long before `now` `t` was, in the largest unit that reads well.
 fn ago_since(t: jiff::Timestamp, now: jiff::Timestamp) -> String {
-    let secs = (now - t).get_seconds().max(0);
+    let secs = (now - t).as_secs().max(0);
     match secs {
         s if s < 90 => format!("{s}s ago"),
         s if s < 90 * 60 => format!("{}m ago", s / 60),
@@ -394,7 +394,7 @@ pub fn gone_lines(stale: bool) -> Vec<DetailLine> {
 /// How long from `now` until `t`, in [`ago_since`]'s units, to the
 /// nearest (a snooze for 3d has `3d left`, not 2d and change).
 fn left_until(t: jiff::Timestamp, now: jiff::Timestamp) -> String {
-    let secs = (t - now).get_seconds().max(0);
+    let secs = (t - now).as_secs().max(0);
     let near = |unit: i64| (secs + unit / 2) / unit;
     match secs {
         s if s < 90 => format!("{s}s left"),
