@@ -9,6 +9,10 @@ Releasing).
 <!-- next-header -->
 ## Unreleased - ReleaseDate
 
+**Full Changelog**: https://github.com/sambrightman/argus/compare/v0.6.0...HEAD
+
+## 0.6.0 - 2026-12-07
+
 ### New
 
 - In the TUI, creating a branch (`b c`) picks where it starts first, as magit does: the current branch (or HEAD when detached), its upstream (saying if you're ahead or behind), then the other branches, local and remote; a remote one becomes its upstream.
@@ -51,7 +55,7 @@ Releasing).
 - A scan reads the statuses of the submodules and worktrees its repos name as soon as each parent's status is in, alongside the others, rather than after every status: they used to wait for the slowest repo and then take their own time (on a 32-core machine, about 300ms of a 970ms scan). With `-v`, they're in the `statuses` step (`statuses of 520 repos, and of 40 submodules and worktrees they name`).
 - With `-v`, a scan's time is all said: after the statuses, finding the submodules and worktrees they name (the submodules' own statuses in it), linking each to its parent, a parent's lines for what's inside its submodules, and the flags, each as `scan: …`. That work was in the scan's total but in none of its steps.
 
-**Full Changelog**: https://github.com/sambrightman/argus/compare/v0.5.1...HEAD
+**Full Changelog**: https://github.com/sambrightman/argus/compare/v0.5.1...v0.6.0
 
 ## 0.5.1 - 2026-11-27
 
