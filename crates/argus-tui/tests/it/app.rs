@@ -1202,11 +1202,10 @@ fn s_sorts_the_steps_by_time_then_totals_them_by_kind() {
         app.on_key(key(c));
     }
     app.on_key(code(KeyCode::Enter));
-    app.on_key(key('s'));
-    app.on_key(key('s'));
     let screen = render(&mut app, 100, 30);
+    assert!(screen.contains("time by kind"), "{screen}");
     assert!(
-        screen.contains("files       ") && !screen.contains("status    "),
+        screen.contains("files                     3     44ms") && !screen.contains("status    "),
         "{screen}"
     );
 }

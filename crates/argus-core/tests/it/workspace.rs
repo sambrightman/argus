@@ -1212,6 +1212,30 @@ fn several_worktrees_outside_the_roots_are_all_children() {
     assert_eq!(n, ["acme/app", "wt1", "wt2"]);
 }
 
+/// A worktree added after the scan is listed, with its own status, when
+/// its main repo is re-read: not read ahead with it, it's read then.
+#[test]
+fn a_worktree_added_since_the_scan_comes_with_its_mains_refresh() {
+    let sb = Sandbox::new();
+    sb.remote("acme", "app");
+    let app = sb.clone_as_github("acme", "app", "dev/app");
+    let mut w = ws(&sb, "");
+    assert_eq!(names(&w, ALL), ["acme/app"]);
+    let wt = sb.path("elsewhere/wt");
+    git(
+        &app,
+        &["worktree", "add", "-q", "-b", "wt", wt.to_str().unwrap()],
+    );
+    w.refresh(&app);
+    assert_eq!(names(&w, ALL), ["acme/app", "wt"]);
+    let wt = wt.canonicalize().unwrap();
+    let s = w
+        .get(&wt)
+        .and_then(|e| e.status())
+        .expect("its status read");
+    assert_eq!(s.head.branch(), Some("wt"));
+}
+
 #[test]
 fn depth_stops_at_a_cycle() {
     let sb = Sandbox::new();
