@@ -102,6 +102,16 @@ deferred.
 
 ## Next steps
 
+- **zsh and fish in the shell popup, started ahead as bash is** (prototype
+  on the `popup-shell` branch: today only bash is preloaded; others start
+  when `!` is pressed). Each needs its own wait for the directory after
+  its login files (zsh: a `ZDOTDIR` whose `.zshrc` sources the user's and
+  then reads the FIFO; fish: `--init-command`), and its own history
+  handling: zsh reads `HISTFILE` itself at startup (`fc -R`; with
+  `SHARE_HISTORY` or `INC_APPEND_HISTORY` it rereads as it goes), fish
+  keeps its history in its own file and merges it (`history merge`).
+  Either needs the same proof bash has: a test comparing the history it
+  leaves, in memory and on disk, with a shell started then.
 - **More from the forge:** the details show GitHub's open issue and pull
   request counts and each branch's pull request (`[ui] forge_info`,
   `status --forge`). Not yet: in `--json`; forges other than GitHub.
