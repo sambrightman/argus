@@ -9,12 +9,16 @@
 //! `C-]`, which hides it (the shell carries on; `!` there shows it again).
 //! A shell that exits goes, and a spare takes the next one's place.
 //!
-//! Waiting: a startup file of argus's (`--rcfile`) sources the login files
-//! and then reads a directory from a FIFO; argus writes the repo's path to
-//! it, the shell `cd`s there, and the file ends, so bash reads its history
-//! (after its startup files, as always: the history is that moment's, not
-//! the preload's) and shows its prompt. Other shells aren't preloaded:
-//! each starts when asked, as a login shell, in the popup all the same.
+//! Waiting: a startup file of argus's (`--rcfile`, `shell-rc.bash`) sources
+//! the login files, reads the history from a copy of its file, and then
+//! reads a directory from a FIFO; argus writes the repo's path to it, the
+//! shell `cd`s there and shows its prompt. Before the path argus sends a
+//! letter saying how the history file differs from the copy read
+//! ([`history_verdict`]), so the shell reads only what other shells added
+//! meanwhile, or all of it again, leaving its history (in memory and in
+//! the file, later) exactly as a shell started then would. Other shells
+//! aren't preloaded: each starts when asked, as a login shell, in the popup
+//! all the same.
 
 use std::collections::HashMap;
 use std::io::Write as _;
@@ -42,6 +46,43 @@ use ratatui::widgets::{Block, BorderType, Clear};
 /// exactly as a shell started then would: see the file), then a wait for
 /// the directory to start in (NUL-ended: any path will do).
 const RCFILE: &str = include_str!("shell-rc.bash");
+
+/// How the history file (`now`) differs from the copy a preloaded shell
+/// read (`then`), as the startup file takes it: `u` the same; `n` only
+/// lines added (it starts with the copy, byte for byte, and the copy ends
+/// a line), so only those are read; `r` anything else (rewritten, trimmed,
+/// a line half written), so it's all read again.
+pub fn history_verdict(then: &[u8], now: &[u8]) -> char {
+    if now == then {
+        'u'
+    } else if now.starts_with(then) && (then.is_empty() || then.ends_with(b"\n")) {
+        'n'
+    } else {
+        'r'
+    }
+}
+
+/// The letter for a preloaded shell's history, its copies in `dir`: `-`
+/// when it read none (too old a bash, history off…), `r` when the file
+/// can't be copied or read. The file is copied first (`hist.snap.now`), and
+/// a verdict of `n` has the shell read the added lines from that copy: what
+/// was compared is what's read, whatever's written to the file meanwhile.
+fn history_letter(dir: &Path) -> char {
+    use std::os::unix::ffi::OsStrExt;
+    let snap = dir.join("hist.snap");
+    let Ok(name) = std::fs::read(dir.join("hist.snap.file")) else {
+        return '-';
+    };
+    let histfile = Path::new(std::ffi::OsStr::from_bytes(&name));
+    let now = dir.join("hist.snap.now");
+    if std::fs::copy(histfile, &now).is_err() {
+        return 'r';
+    }
+    match (std::fs::read(&snap), std::fs::read(&now)) {
+        (Ok(then), Ok(now)) => history_verdict(&then, &now),
+        _ => 'r',
+    }
+}
 
 /// What the key that hides the popup is (`C-]`, telnet's escape). A
 /// terminal sends it as the byte 0x1d, which crossterm reads as `C-5` (as
@@ -118,6 +159,8 @@ struct Shell {
     fifo: Option<(std::fs::File, PathBuf)>,
     /// Whether it's been told its directory (or never waits for one).
     woken: bool,
+    /// Whether the copies of its history are gone (see [`Shell::tidy`]).
+    tidied: bool,
 }
 
 impl Shell {
@@ -134,8 +177,16 @@ impl Shell {
             ("COLORTERM".to_string(), "truecolor".to_string()),
         ]);
         let (args, fifo) = if preload {
+            // (copies of the history go here: the owner's alone, and made
+            // now, not one that was there already)
             let dir = std::env::temp_dir().join(format!("argus-shell-{}-{id}", std::process::id()));
-            std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                std::fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(&dir)
+                    .map_err(|e| format!("{}: {e}", dir.display()))?;
+            }
             let rc = dir.join("rc.bash");
             std::fs::write(&rc, RCFILE).map_err(|e| format!("{}: {e}", rc.display()))?;
             let fifo = dir.join("wake");
@@ -156,6 +207,10 @@ impl Shell {
                 .open(&fifo)
                 .map_err(|e| format!("{}: {e}", fifo.display()))?;
             env.insert("ARGUS_WAKE".into(), fifo.to_string_lossy().into_owned());
+            env.insert(
+                "ARGUS_HISTSNAP".into(),
+                dir.join("hist.snap").to_string_lossy().into_owned(),
+            );
             let args = vec![
                 "--rcfile".into(),
                 rc.to_string_lossy().into_owned(),
@@ -199,6 +254,7 @@ impl Shell {
             pty: own,
             size,
             woken: fifo.is_none(),
+            tidied: fifo.is_none(),
             fifo,
         })
     }
@@ -224,21 +280,54 @@ impl Shell {
         );
     }
 
-    /// A preloaded shell told to start in `cwd` (in the background: if it's
-    /// still loading, the FIFO waits for it).
+    /// A preloaded shell told to start in `cwd`, after the letter for its
+    /// history ([`history_letter`]): on a thread of its own, the history
+    /// file copied and compared there. A shell still loading finds it all
+    /// in the FIFO when it gets there (and, not having said where its
+    /// history is yet, `-`: it reads the file whole).
     fn wake(&mut self, cwd: &Path) {
         if self.woken {
             return;
         }
         self.woken = true;
-        let Some((fifo, _)) = self.fifo.as_mut() else {
+        let Some((fifo, dir)) = self.fifo.as_ref() else {
             return;
         };
-        // (a path is far shorter than a FIFO's buffer: this doesn't block,
-        // and waits there for a shell still loading)
-        let mut path = cwd.as_os_str().as_encoded_bytes().to_vec();
-        path.push(0);
-        let _ = fifo.write_all(&path);
+        let Ok(mut fifo) = fifo.try_clone() else {
+            return;
+        };
+        let (dir, cwd) = (dir.clone(), cwd.to_path_buf());
+        std::thread::spawn(move || {
+            let mut said = vec![history_letter(&dir) as u8];
+            said.extend_from_slice(cwd.as_os_str().as_encoded_bytes());
+            said.push(0);
+            // (a path is far shorter than a FIFO's buffer: this doesn't
+            // block, and stays there for a shell still loading, argus
+            // holding the FIFO open)
+            let _ = fifo.write_all(&said);
+        });
+    }
+
+    /// The copies of the history removed once the shell's read what it
+    /// needed of them (it says so: `hist.snap.done`).
+    fn tidy(&mut self) {
+        if self.tidied || !self.woken {
+            return;
+        }
+        let Some((_, dir)) = self.fifo.as_ref() else {
+            return;
+        };
+        if dir.join("hist.snap.done").exists() {
+            for f in [
+                "hist.snap",
+                "hist.snap.now",
+                "hist.snap.file",
+                "hist.snap.done",
+            ] {
+                let _ = std::fs::remove_file(dir.join(f));
+            }
+            self.tidied = true;
+        }
     }
 
     fn send(&self, bytes: Vec<u8>) {
@@ -356,7 +445,10 @@ impl Shells {
                 .find(|s| s.id == id);
             match e {
                 Event::Wakeup | Event::MouseCursorDirty | Event::CursorBlinkingChange => {
-                    dirty |= self.is_shown(id)
+                    dirty |= self.is_shown(id);
+                    if let Some(s) = self.open.values_mut().find(|s| s.id == id) {
+                        s.tidy();
+                    }
                 }
                 Event::PtyWrite(text) => {
                     if let Some(s) = shell {
@@ -628,6 +720,51 @@ mod tests {
         assert!(hides(&k(KeyCode::Char(']'), ctrl)));
         assert!(hides(&k(KeyCode::Char('5'), ctrl)));
         assert!(!hides(&k(KeyCode::Char(']'), none)));
+    }
+
+    #[test]
+    fn the_history_verdict_reads_only_what_was_added_and_all_else_again() {
+        // the same: nothing to read
+        assert_eq!(history_verdict(b"a\nb\n", b"a\nb\n"), 'u');
+        assert_eq!(history_verdict(b"", b""), 'u');
+        // lines added after whole lines: only those
+        assert_eq!(history_verdict(b"a\nb\n", b"a\nb\nc\n"), 'n');
+        assert_eq!(history_verdict(b"", b"c\n"), 'n');
+        // added to a line half written: all again
+        assert_eq!(history_verdict(b"a\nb", b"a\nbc\n"), 'r');
+        // trimmed, rewritten, shorter: all again
+        assert_eq!(history_verdict(b"a\nb\n", b"b\nc\n"), 'r');
+        assert_eq!(history_verdict(b"a\nb\n", b"a\nB\n"), 'r');
+        assert_eq!(history_verdict(b"a\nb\n", b"a\n"), 'r');
+        assert_eq!(history_verdict(b"a\nb\n", b""), 'r');
+    }
+
+    #[test]
+    fn the_history_letter_copies_the_file_and_compares() {
+        let dir = std::env::temp_dir().join(format!("argus-shell-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // no history read: `-`
+        assert_eq!(history_letter(&dir), '-');
+        let hist = dir.join("history");
+        std::fs::write(&hist, "a\n").unwrap();
+        std::fs::write(dir.join("hist.snap"), "a\n").unwrap();
+        std::fs::write(
+            dir.join("hist.snap.file"),
+            hist.as_os_str().as_encoded_bytes(),
+        )
+        .unwrap();
+        assert_eq!(history_letter(&dir), 'u');
+        std::fs::write(&hist, "a\nb\n").unwrap();
+        assert_eq!(history_letter(&dir), 'n');
+        // what's read is the copy compared
+        assert_eq!(std::fs::read(dir.join("hist.snap.now")).unwrap(), b"a\nb\n");
+        std::fs::write(&hist, "b\n").unwrap();
+        assert_eq!(history_letter(&dir), 'r');
+        // gone: all again (the shell finds it gone too)
+        std::fs::remove_file(&hist).unwrap();
+        assert_eq!(history_letter(&dir), 'r');
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
