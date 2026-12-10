@@ -37,17 +37,11 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::widgets::{Block, BorderType, Clear};
 
-/// The startup file a preloaded bash runs: a login shell's files, then a
-/// wait for the directory to start in (NUL-ended: any path will do).
-const RCFILE: &str = r#"[ -r /etc/profile ] && . /etc/profile
-for __argus_f in ~/.bash_profile ~/.bash_login ~/.profile; do
-  [ -r "$__argus_f" ] && { . "$__argus_f"; break; }
-done
-unset __argus_f
-IFS= read -r -d '' __argus_dir < "$ARGUS_WAKE"
-cd -- "$__argus_dir" || true
-unset __argus_dir ARGUS_WAKE
-"#;
+/// The startup file a preloaded bash runs (`--rcfile`): a login shell's
+/// files, its history read ahead (only where that leaves the history file
+/// exactly as a shell started then would: see the file), then a wait for
+/// the directory to start in (NUL-ended: any path will do).
+const RCFILE: &str = include_str!("shell-rc.bash");
 
 /// What the key that hides the popup is (`C-]`, telnet's escape). A
 /// terminal sends it as the byte 0x1d, which crossterm reads as `C-5` (as
@@ -115,9 +109,15 @@ struct Shell {
     /// loop (whose resizing exits the process when it fails).
     pty: OwnedFd,
     size: (u16, u16),
-    /// Where a preloaded shell waits to be told its directory, and the
-    /// folder holding it and its startup file; none once it's woken.
-    wake: Option<(PathBuf, PathBuf)>,
+    /// A preloaded shell's FIFO, held open by argus (read and write), so
+    /// the shell's open of it never blocks, and when argus closes it
+    /// without having written a directory, the shell reads nothing and
+    /// exits; and the folder holding it and the startup file. Kept as long
+    /// as the shell: what's written to a FIFO is lost once it's closed, and
+    /// a shell woken while still loading reads it later.
+    fifo: Option<(std::fs::File, PathBuf)>,
+    /// Whether it's been told its directory (or never waits for one).
+    woken: bool,
 }
 
 impl Shell {
@@ -133,7 +133,7 @@ impl Shell {
             ("TERM".to_string(), "xterm-256color".to_string()),
             ("COLORTERM".to_string(), "truecolor".to_string()),
         ]);
-        let (args, wake) = if preload {
+        let (args, fifo) = if preload {
             let dir = std::env::temp_dir().join(format!("argus-shell-{}-{id}", std::process::id()));
             std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
             let rc = dir.join("rc.bash");
@@ -149,13 +149,19 @@ impl Shell {
             if !made.success() {
                 return Err(format!("mkfifo {}: {made}", fifo.display()));
             }
+            // (std opens it close-on-exec: the shell doesn't get this one)
+            let held = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&fifo)
+                .map_err(|e| format!("{}: {e}", fifo.display()))?;
             env.insert("ARGUS_WAKE".into(), fifo.to_string_lossy().into_owned());
             let args = vec![
                 "--rcfile".into(),
                 rc.to_string_lossy().into_owned(),
                 "-i".into(),
             ];
-            (args, Some((fifo, dir)))
+            (args, Some((held, dir)))
         } else {
             (vec!["-l".into()], None)
         };
@@ -192,7 +198,8 @@ impl Shell {
             to_pty,
             pty: own,
             size,
-            wake,
+            woken: fifo.is_none(),
+            fifo,
         })
     }
 
@@ -220,17 +227,18 @@ impl Shell {
     /// A preloaded shell told to start in `cwd` (in the background: if it's
     /// still loading, the FIFO waits for it).
     fn wake(&mut self, cwd: &Path) {
-        let Some((fifo, dir)) = self.wake.take() else {
+        if self.woken {
+            return;
+        }
+        self.woken = true;
+        let Some((fifo, _)) = self.fifo.as_mut() else {
             return;
         };
+        // (a path is far shorter than a FIFO's buffer: this doesn't block,
+        // and waits there for a shell still loading)
         let mut path = cwd.as_os_str().as_encoded_bytes().to_vec();
         path.push(0);
-        std::thread::spawn(move || {
-            if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(&fifo) {
-                let _ = f.write_all(&path);
-            }
-            let _ = std::fs::remove_dir_all(dir);
-        });
+        let _ = fifo.write_all(&path);
     }
 
     fn send(&self, bytes: Vec<u8>) {
@@ -240,10 +248,13 @@ impl Shell {
 
 impl Drop for Shell {
     fn drop(&mut self) {
-        let _ = self.to_pty.send(Msg::Shutdown);
-        if let Some((_, dir)) = self.wake.take() {
+        // (the FIFO closed first: a shell still waiting reads nothing and
+        // exits, its history untouched, whether or not it heeds SIGHUP)
+        if let Some((fifo, dir)) = self.fifo.take() {
+            drop(fifo);
             let _ = std::fs::remove_dir_all(dir);
         }
+        let _ = self.to_pty.send(Msg::Shutdown);
     }
 }
 
@@ -323,10 +334,7 @@ impl Shells {
                 }
                 None => {
                     self.next += 1;
-                    let mut s =
-                        Shell::spawn(self.next, &self.program, cwd, false, self.size, &self.tx)?;
-                    s.wake = None;
-                    s
+                    Shell::spawn(self.next, &self.program, cwd, false, self.size, &self.tx)?
                 }
             };
             self.open.insert(cwd.to_path_buf(), shell);
