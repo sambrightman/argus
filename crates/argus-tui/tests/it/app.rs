@@ -2768,13 +2768,18 @@ fn files_unfold_to_their_diff() {
         t[both + 1..both + 7],
         ["@@ -1 +1 @@", "-two", "+three", "", "staged (1)", "M both"]
     );
-    assert_eq!(t.len(), both + 7, "the staged side still folded: {t:?}");
+    // (the commits below)
+    assert_eq!(
+        t[both + 7],
+        "unpushed (1)",
+        "the staged side still folded: {t:?}"
+    );
     to_staged(&mut app, "both");
     app.on_key(code(KeyCode::Tab));
     let t = trimmed(&app);
     assert_eq!(
-        t[both + 6..],
-        ["M both", "@@ -1 +1 @@", "-one", "+two"],
+        t[both + 6..both + 12],
+        ["M both", "@@ -1 +1 @@", "-one", "+two", "", "unpushed (1)"],
         "{t:?}"
     );
     // untracked: everything added; binary: said so
@@ -3183,7 +3188,8 @@ fn the_stash_list_says_how_many_are_ignored_and_stops_after_ten() {
             10,
             "[tags.ignore.issues]\nstashes = []",
             "stashes (10)",
-            None,
+            // (then the commits)
+            Some("recent commits"),
         ),
         (11, "", "stashes (11, 11 ignored)", Some("… 1 more")),
     ] {
@@ -5579,8 +5585,13 @@ fn fix_results_are_logged_failures_reported_and_the_log_capped() {
     app.on_msg(done(false));
     assert_eq!(
         app.message.clone().unwrap(),
-        ("acme/clean: push failed ($ for log)".to_string(), true)
+        ("acme/clean: push failed (v $ for log)".to_string(), true)
     );
+    // and v $ is what shows it
+    app.on_key(key('v'));
+    app.on_key(key('$'));
+    assert!(app.show_log);
+    app.show_log = false;
     // at most 1,000 entries: past that, the oldest 100 go
     let entry = app.log[0].clone();
     app.log = vec![entry; 999];
@@ -7525,8 +7536,12 @@ fn a_region_from_a_hunk_takes_whole_hunks() {
     assert_eq!(hunks(&app), (vec![0, 1], 3));
     // shown as one, each hunk all of it (past where the cursor is in it)
     let rows = app.region_rows();
+    // (the hunk's lines, not the blank line after the diff)
     let last = (shown_row(&app, "+added")..app.rows.len())
-        .take_while(|&n| matches!(&app.rows[n], Row::Detail { line, .. } if line.diff.is_some()))
+        .take_while(|&n| {
+            matches!(&app.rows[n], Row::Detail { line, .. }
+            if line.diff.as_ref().is_some_and(|d| d.hunk.is_some()))
+        })
         .last()
         .unwrap();
     assert!(
@@ -11752,6 +11767,8 @@ fn changes_are_listed_by_section_each_file_with_that_sides_letter() {
             )),
             Row::Repo(_) => None,
         })
+        // (the commits after them aren't changes)
+        .take_while(|(_, section, _)| section.is_some())
         .collect();
     let want = [
         ("untracked (2)", Some(Section::Untracked), true),
@@ -11820,11 +11837,12 @@ fn changes_are_listed_by_section_each_file_with_that_sides_letter() {
         Row::Detail { line, .. } => !blank(line) || line.is_body(),
         Row::Repo(_) => true,
     }));
-    // the last diff of all has nothing after it to set apart
+    // the last diff of the changes is set apart from the commits after it
     to_staged(&mut app, "both");
     app.on_key(code(KeyCode::Tab));
     let t = trimmed(&app);
-    assert_eq!(t.last().map(String::as_str), Some("+two"), "{t:?}");
+    let two = t.iter().rposition(|l| l == "+two").unwrap();
+    assert_eq!(t[two + 1..two + 3], ["", "unpushed (1)"], "{t:?}");
 }
 
 #[test]
@@ -12166,22 +12184,24 @@ fn the_cursor_moves_on_as_magit_does_when_its_line_goes() {
     after(&mut app, &["add", "README"]);
     assert_eq!(here(&app), at("staged (2)", Section::Staged));
     assert!(in_dirty(&app));
-    // a section gone from its own line, none after it: the one before
+    // a section gone from its own line, no section after it: on to the
+    // next heading, as magit's (the commits not pushed)
     after(&mut app, &["reset", "-q"]);
     dirty_line(&mut app, Section::Unstaged, None);
     after(&mut app, &["checkout", "--", "."]);
-    assert_eq!(here(&app), at("untracked (2)", Section::Untracked));
+    assert_eq!(here(&app), ("unpushed (1)".into(), None));
     assert!(in_dirty(&app));
     // in a diff: its hunk gone with its file, on to the next file
     after(&mut app, &["add", "-N", "bin", "new"]);
     dirty_line(&mut app, Section::Unstaged, Some("bin"));
     after(&mut app, &["add", "bin"]);
     assert_eq!(here(&app), at("A new", Section::Unstaged));
-    // no section left at all: the line before them
+    // no section left at all: on to the heading after them, the commit
+    // made among those not pushed
     after(&mut app, &["add", "new"]);
     dirty_line(&mut app, Section::Staged, None);
     after(&mut app, &["commit", "-q", "-m", "all"]);
-    assert_eq!(here(&app), ("branches (1)".into(), None));
+    assert_eq!(here(&app), ("unpushed (2)".into(), None));
     // a hunk folded away under the cursor, another file after its own in
     // the section: the hunk's own line
     write(&d, "README", "one more\n");
@@ -13117,14 +13137,17 @@ fn the_same_commits_under_an_issue_and_under_their_branch_fold_separately() {
     // unfolding the branch's commits leaves the issue's folded, and the
     // cursor on the branch
     cursor_on_detail(&mut app, "feature", "  * feat");
+    // (shown already as not pushed, and as the newest)
+    let open = shown(&app, &commit_line);
+    assert_eq!(open, 2, "{:?}", trimmed(&app));
     app.on_key(code(KeyCode::Tab));
-    assert_eq!(shown(&app, &commit_line), 1, "{:?}", trimmed(&app));
+    assert_eq!(shown(&app, &commit_line), open + 1, "{:?}", trimmed(&app));
     assert!(trimmed(&app)[app.cursor_line()].starts_with("* feat"));
     assert!(trimmed(&app)[app.cursor_line() + 1].starts_with(&commit_line));
     // and the other way round: the issue's, with the branch's as they were
     cursor_on_detail(&mut app, "feature", "issue     1 unpushed commit");
     app.on_key(code(KeyCode::Tab));
-    assert_eq!(shown(&app, &commit_line), 2);
+    assert_eq!(shown(&app, &commit_line), open + 2);
     assert!(trimmed(&app)[app.cursor_line()].starts_with("issue     1 unpushed"));
     // a commit unfolded under the branch isn't under the issue
     let under_branch = |app: &App| {
@@ -13153,7 +13176,7 @@ fn the_same_commits_under_an_issue_and_under_their_branch_fold_separately() {
     // folding the issue's commits leaves the branch's
     cursor_on_detail(&mut app, "feature", "issue     1 unpushed commit");
     app.on_key(code(KeyCode::Tab));
-    assert_eq!(shown(&app, &commit_line), 1);
+    assert_eq!(shown(&app, &commit_line), open + 1);
     assert!(trimmed(&app)[under_branch(&app)].starts_with(&commit_line));
     // a status coming back keeps the cursor on the branch's copy
     app.cursor = app.row_of_detail(under_branch(&app));
@@ -14059,5 +14082,70 @@ fn renaming_the_default_asks_its_new_name() {
     assert!(
         screen.contains("the new default branch's name:"),
         "{screen}"
+    );
+}
+
+/// As magit's status ends: the current branch's commits on no remote,
+/// then the newest ten from HEAD, both open until folded, each commit
+/// unfolding into itself. Nothing unpushed, no heading for it; no commits
+/// at all, no recent ones.
+#[test]
+fn the_details_end_with_the_unpushed_commits_then_the_recent_ones() {
+    let (_sb, mut app) = setup_with("", |sb| {
+        for i in 0..11 {
+            commit(&sb.path("dev/clean"), &format!("c{i}"));
+        }
+        let empty = sb.path("dev/empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        git(&empty, &["init", "-q"]);
+    });
+    cursor_on_detail(&mut app, "clean", "recent commits");
+    let t = trimmed(&app);
+    let unpushed = t.iter().position(|l| l == "unpushed (11)").expect("{t:?}");
+    let recent = app.cursor_line();
+    assert_eq!(t[recent], "recent commits");
+    // all eleven not pushed, the newest first, then the recent ones
+    assert_eq!(recent - unpushed - 1, 11, "{t:?}");
+    assert!(t[unpushed + 1].contains(" c10  "), "{t:?}");
+    // the newest ten, and nothing said of the rest
+    assert_eq!(t.len() - recent - 1, 10, "{t:?}");
+    assert!(t[recent + 1].contains(" c10  ") && t[recent + 10].contains(" c1  "));
+    // Tab on the heading folds them
+    app.on_key(code(KeyCode::Tab));
+    assert_eq!(trimmed(&app).len(), recent + 1);
+    // a commit unfolds into itself
+    cursor_on_detail(&mut app, "clean", "unpushed (11)");
+    app.cursor += 1;
+    app.on_key(code(KeyCode::Tab));
+    assert!(trimmed(&app)[unpushed + 2].starts_with("commit "));
+    // (a repo's own lines)
+    let of = |app: &App, repo: &str| -> Vec<String> {
+        app.rows
+            .iter()
+            .filter_map(|r| match r {
+                Row::Detail { repo: i, line } if app.ws.entries[*i].path.ends_with(repo) => {
+                    Some(line.parts.iter().map(|p| p.1.as_str()).collect())
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    // nothing unpushed: the recent ones alone
+    cursor_on_detail(&mut app, "dirty", "path");
+    let dirty = of(&app, "dirty");
+    assert!(dirty.contains(&"recent commits".to_string()), "{dirty:?}");
+    assert!(
+        !dirty.iter().any(|l| l.starts_with("unpushed")),
+        "{dirty:?}"
+    );
+    // no commits: neither
+    cursor_on_detail(&mut app, "empty", "path");
+    let empty = of(&app, "empty");
+    assert!(empty[0].starts_with("path"), "{empty:?}");
+    assert!(
+        !empty
+            .iter()
+            .any(|l| l == "recent commits" || l.starts_with("unpushed")),
+        "{empty:?}"
     );
 }

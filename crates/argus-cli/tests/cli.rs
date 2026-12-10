@@ -2493,6 +2493,11 @@ fn status_details_prints_what_the_tui_details_show() {
     ] {
         assert!(out.contains(want), "{want:?} not in:\n{out}");
     }
+    // the commits the TUI reads as it shows them aren't listed
+    assert!(
+        !out.contains("recent commits") && !out.contains("unpushed ("),
+        "{out}"
+    );
     // the auto-fix is what plain `argus fix` runs: no command to name
     let auto = out.lines().find(|l| l.contains("auto-fix  ")).unwrap();
     assert!(

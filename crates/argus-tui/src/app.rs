@@ -219,6 +219,8 @@ pub enum Action {
 
 /// Most commits a list unfolds into.
 const MAX_COMMITS: usize = 50;
+/// The commits a repo's details list as its recent ones (magit's 10).
+const MAX_RECENT: usize = 10;
 /// Most files an untracked directory unfolds into.
 const MAX_DIR_FILES: usize = 200;
 
@@ -270,36 +272,43 @@ fn unfold(
     let note = |part| vec![line(vec![part]).at(Seg::Note)];
     let failed = |e: String| note((Some(Role::Error), e));
     match x {
-        Expand::Commits(range) => match history::commits(repo, range, MAX_COMMITS) {
-            Err(e) => failed(e),
-            Ok((v, _)) if v.is_empty() => note(dim("no commits".into())),
-            Ok((v, more)) => {
-                let mut rows: Vec<DetailLine> = v
-                    .into_iter()
-                    .map(|c| {
-                        let when = c.time.map(|t| format!(", {}", ago(t))).unwrap_or_default();
-                        DetailLine {
-                            expand: Some(Expand::Commit(c.id.clone())),
-                            ..line(vec![
-                                dim(c.id.chars().take(7).collect()),
-                                (None, format!(" {}", c.summary)),
-                                dim(format!("  {}{when}", c.author)),
-                            ])
-                        }
-                        .at(Seg::Commit(c.id))
-                    })
-                    .collect();
-                if more {
-                    rows.push(
-                        line(vec![dim(format!(
-                            "… more (the newest {MAX_COMMITS} shown)"
-                        ))])
-                        .at(Seg::More),
-                    );
+        Expand::Commits(_) | Expand::Recent => {
+            let (range, max) = match x {
+                Expand::Commits(range) => (range.clone(), MAX_COMMITS),
+                _ => (history::Range::Ancestors { tip: "HEAD".into() }, MAX_RECENT),
+            };
+            match history::commits(repo, &range, max) {
+                Err(e) => failed(e),
+                Ok((v, _)) if v.is_empty() => note(dim("no commits".into())),
+                Ok((v, more)) => {
+                    let mut rows: Vec<DetailLine> = v
+                        .into_iter()
+                        .map(|c| {
+                            let when = c.time.map(|t| format!(", {}", ago(t))).unwrap_or_default();
+                            DetailLine {
+                                expand: Some(Expand::Commit(c.id.clone())),
+                                ..line(vec![
+                                    dim(c.id.chars().take(7).collect()),
+                                    (None, format!(" {}", c.summary)),
+                                    dim(format!("  {}{when}", c.author)),
+                                ])
+                            }
+                            .at(Seg::Commit(c.id))
+                        })
+                        .collect();
+                    // (the recent ones are a few by design: no more said)
+                    if more && max == MAX_COMMITS {
+                        rows.push(
+                            line(vec![dim(format!(
+                                "… more (the newest {MAX_COMMITS} shown)"
+                            ))])
+                            .at(Seg::More),
+                        );
+                    }
+                    rows
                 }
-                rows
             }
-        },
+        }
         Expand::UnpushedBranches => s
             .branches
             .iter()
@@ -6986,7 +6995,7 @@ impl App {
                     outcome.output.clone(),
                 );
                 if !outcome.success {
-                    self.error(format!("{label} failed ($ for log)"));
+                    self.error(format!("{label} failed (v $ for log)"));
                 }
                 self.ask_to_pop_plain(&path, &op, &outcome);
                 if let Op::Apply { .. } = op
@@ -7039,7 +7048,7 @@ impl App {
                         fx.extend(self.confirmed(Confirmed::DefaultBranch(path, change, None)));
                     } else {
                         let name = self.name_of(&path);
-                        self.error(format!("{name}: not changed: {label} failed ($ for log)"));
+                        self.error(format!("{name}: not changed: {label} failed (v $ for log)"));
                     }
                 }
                 return fx;
@@ -7067,7 +7076,7 @@ impl App {
                             }
                             if !ok {
                                 self.error(format!(
-                                    "{name}: {} failed ($ for log)",
+                                    "{name}: {} failed (v $ for log)",
                                     a.fix.op.label()
                                 ));
                             }
@@ -7119,7 +7128,7 @@ impl App {
                 let mut fx = self.start_jobs(jobs);
                 if !errors.is_empty() {
                     self.error(format!(
-                        "{} forge listing(s) failed ($ for log)",
+                        "{} forge listing(s) failed (v $ for log)",
                         errors.len()
                     ));
                 }

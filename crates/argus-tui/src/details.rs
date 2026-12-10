@@ -86,6 +86,10 @@ pub enum Seg {
     Commit(String),
     /// The heading of a commit's files.
     Files,
+    /// The heading of the current branch's commits on no remote.
+    Unpushed,
+    /// The heading of the newest commits from HEAD.
+    Recent,
 }
 
 impl Seg {
@@ -94,7 +98,13 @@ impl Seg {
     pub fn open_by_default(&self) -> bool {
         matches!(
             self,
-            Seg::Branches | Seg::Stashes | Seg::Section(_) | Seg::Files | Seg::Hunk(..)
+            Seg::Branches
+                | Seg::Stashes
+                | Seg::Section(_)
+                | Seg::Files
+                | Seg::Hunk(..)
+                | Seg::Unpushed
+                | Seg::Recent
         )
     }
 
@@ -225,6 +235,8 @@ impl DetailLine {
 pub enum Expand {
     /// A list of commits.
     Commits(Range),
+    /// The newest few commits from HEAD.
+    Recent,
     /// The other local branches with commits on no remote, each unfolding
     /// into them.
     UnpushedBranches,
@@ -809,6 +821,27 @@ pub fn details(
                 line(vec![styled(Role::Dim, format!("    … {more} more"))])
                     .at(Seg::Stashes)
                     .at(Seg::More),
+            );
+        }
+    }
+    // as magit's status ends: the current branch's commits on no remote,
+    // then the newest commits (read as they're shown: the TUI's)
+    if let Hints::Keys = hints {
+        let head = s.branches.iter().find(|b| b.is_head);
+        if let Some((b, n)) = head.and_then(|b| Some((b, b.unpushed.filter(|&n| n > 0)?))) {
+            v.push(
+                line(vec![styled(Role::Ahead, format!("unpushed ({n})"))])
+                    .at(Seg::Unpushed)
+                    .unfolding(Some(Expand::Commits(Range::NotOnRemote {
+                        tip: format!("refs/heads/{}", b.name),
+                    }))),
+            );
+        }
+        if s.head_commit.is_some() {
+            v.push(
+                line(vec![styled(Role::Dim, "recent commits")])
+                    .at(Seg::Recent)
+                    .unfolding(Some(Expand::Recent)),
             );
         }
     }
