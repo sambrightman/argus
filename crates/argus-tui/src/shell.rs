@@ -49,13 +49,17 @@ const RCFILE: &str = include_str!("shell-rc.bash");
 
 /// How the history file (`now`) differs from the copy a preloaded shell
 /// read (`then`), as the startup file takes it: `u` the same; `n` only
-/// lines added (it starts with the copy, byte for byte, and the copy ends
-/// a line), so only those are read; `r` anything else (rewritten, trimmed,
-/// a line half written), so it's all read again.
+/// added to (it starts with the copy, byte for byte), so only what's new
+/// is read; `r` anything else (rewritten, trimmed), so it's all read again.
+///
+/// A copy ending in a line half written (another shell caught saving) is
+/// added to like any other: bash reads, and counts, only whole lines
+/// (readline's `read_history_range`, 4.4 to 5.3), so the half line wasn't
+/// read, and `history -n` starts at it, whole by then.
 pub fn history_verdict(then: &[u8], now: &[u8]) -> char {
     if now == then {
         'u'
-    } else if now.starts_with(then) && (then.is_empty() || then.ends_with(b"\n")) {
+    } else if now.starts_with(then) {
         'n'
     } else {
         'r'
@@ -337,11 +341,15 @@ impl Shell {
 
 impl Drop for Shell {
     fn drop(&mut self) {
-        // (the FIFO closed first: a shell still waiting reads nothing and
-        // exits, its history untouched, whether or not it heeds SIGHUP)
+        // A shell still waiting exits, its history untouched, whether or
+        // not it heeds SIGHUP (bash 3.2 doesn't, blocked opening a FIFO):
+        // the FIFO's path goes first, then argus's handle. One that opened
+        // it before reads nothing (no writer left) and exits; one that
+        // hadn't finds no FIFO and exits. Closed first, a shell opening it
+        // after would wait for a writer for ever.
         if let Some((fifo, dir)) = self.fifo.take() {
-            drop(fifo);
             let _ = std::fs::remove_dir_all(dir);
+            drop(fifo);
         }
         let _ = self.to_pty.send(Msg::Shutdown);
     }
@@ -681,6 +689,10 @@ pub fn encode(k: KeyEvent, app_cursor: bool) -> Option<Vec<u8>> {
 }
 
 #[cfg(test)]
+#[path = "shell_history_tests.rs"]
+mod history_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -730,8 +742,9 @@ mod tests {
         // lines added after whole lines: only those
         assert_eq!(history_verdict(b"a\nb\n", b"a\nb\nc\n"), 'n');
         assert_eq!(history_verdict(b"", b"c\n"), 'n');
-        // added to a line half written: all again
-        assert_eq!(history_verdict(b"a\nb", b"a\nbc\n"), 'r');
+        // a line half written, finished: from that line (bash didn't
+        // read it)
+        assert_eq!(history_verdict(b"a\nb", b"a\nbc\n"), 'n');
         // trimmed, rewritten, shorter: all again
         assert_eq!(history_verdict(b"a\nb\n", b"b\nc\n"), 'r');
         assert_eq!(history_verdict(b"a\nb\n", b"a\nB\n"), 'r');

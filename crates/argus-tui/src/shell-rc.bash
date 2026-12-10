@@ -19,9 +19,10 @@ unset __argus_f
 # read after this file finds HISTFILE blank: nothing is read, and nothing
 # is written while it's blank. When the shell's shown, argus copies the
 # history file again (ARGUS_HISTSNAP.now) and compares the two, and sends
-# what it found before the directory: `u`, the same; `n`, only lines
-# added (the new copy starts with the first, byte for byte, which ends a
-# line); `r`, anything else. The first prompt puts HISTFILE back and, for
+# what it found before the directory: `u`, the same; `n`, only added to
+# (the new copy starts with the first, byte for byte: a line half written
+# then wasn't read, bash reading only whole lines, so it's read now);
+# `r`, anything else. The first prompt puts HISTFILE back and, for
 # `n`, reads the added lines from the new copy (with histappend on for it,
 # or bash counts them as this session's and writes them again on exit);
 # for `r` (or anything else) it reads the file again whole, as bash would.
