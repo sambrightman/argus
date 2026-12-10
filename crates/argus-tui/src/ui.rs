@@ -370,7 +370,8 @@ fn draw_list(f: &mut Frame, app: &mut App, v: &View, area: Rect) -> Vec<LinkAt> 
                         for (n, (role, s)) in line.parts.iter().enumerate() {
                             // a link, where all of it fits
                             let x: usize = spans.iter().map(Span::width).sum();
-                            let fits = x + UnicodeWidthStr::width(s.as_str()) <= body.width.into();
+                            let fits =
+                                x + UnicodeWidthStr::width(s.as_str()) <= usize::from(body.width);
                             let url = line.links.iter().find(|l| l.0 == n).filter(|_| fits);
                             links.extend(url.map(|(_, url)| LinkAt {
                                 x: body.x + x as u16,

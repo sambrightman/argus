@@ -11,6 +11,7 @@ pub mod input;
 pub mod menu;
 pub mod messages;
 pub mod refine;
+pub mod shell;
 pub mod theme;
 pub mod ui;
 
@@ -94,6 +95,23 @@ pub fn run(mut ws: Workspace, opts: Options) -> Result<(), Error> {
     let mut terminal = init_terminal(&rt.panics);
     app.scanning = true;
     rt.exec(&mut app, Effect::Scan);
+    // the shell `!` opens in a popup, its startup done ahead (bash's)
+    let program = app
+        .ws
+        .config
+        .tools
+        .shell
+        .clone()
+        .or_else(|| std::env::var("SHELL").ok())
+        .unwrap_or_else(|| "/bin/sh".into());
+    let screen = terminal.size()?;
+    let mut shells = shell::Shells::new(
+        program,
+        ratatui::layout::Rect::new(0, 0, screen.width, screen.height),
+    );
+    if let Err(e) = shells.preload() {
+        app.report_error(format!("shell: {e}"));
+    }
     let mut tick = 0usize;
     // Drawn only when something may have changed, or while the spinner
     // turns: even a frame that changes nothing writes to the terminal,
@@ -129,7 +147,16 @@ pub fn run(mut ws: Workspace, opts: Options) -> Result<(), Error> {
                 argus_core::trace::if_slow(
                     "frame",
                     || "frame drawn, slowly".into(),
-                    || terminal.draw(|f| links = ui::draw(f, &mut app, &view)),
+                    || {
+                        terminal.draw(|f| {
+                            links = ui::draw(f, &mut app, &view);
+                            // (nothing is linked under the popup)
+                            if shells.visible() {
+                                links.clear();
+                                shells.draw(f, f.area());
+                            }
+                        })
+                    },
                 )?;
                 ui::write_links(terminal.backend_mut(), &links)?;
                 drawn = std::time::Instant::now();
@@ -140,15 +167,38 @@ pub fn run(mut ws: Workspace, opts: Options) -> Result<(), Error> {
             let now = std::time::Instant::now();
             let wait = wait_for_key(rt.working() || rt.has_results(), busy);
             let wait = app.next_tick(now).map_or(wait, |t| t.min(wait));
+            // (a shell's output shows as it comes: nothing wakes the loop)
+            let wait = match shells.visible() {
+                true => wait.min(Duration::from_millis(8)),
+                false => wait,
+            };
             if event::poll(wait)? {
                 // a resize too
                 dirty = true;
                 if let Event::Key(k) = event::read()?
                     && k.kind != KeyEventKind::Release
                 {
-                    for e in app.on_key(k) {
-                        left.extend(rt.exec(&mut app, e));
+                    if shells.visible() {
+                        shells.key(k);
+                        // hidden: what the shell did may have changed repos
+                        if !shells.visible() {
+                            for e in app.on_msg(Msg::Suspended(Ok(()))) {
+                                left.extend(rt.exec(&mut app, e));
+                            }
+                        }
+                    } else {
+                        for e in app.on_key(k) {
+                            left.extend(rt.exec(&mut app, e));
+                        }
                     }
+                }
+            }
+            let was_shown = shells.visible();
+            dirty |= shells.pump();
+            // the shell exited: as for one hidden
+            if was_shown && !shells.visible() {
+                for e in app.on_msg(Msg::Suspended(Ok(()))) {
+                    left.extend(rt.exec(&mut app, e));
                 }
             }
             let ticked = app.tick(std::time::Instant::now());
@@ -168,6 +218,12 @@ pub fn run(mut ws: Workspace, opts: Options) -> Result<(), Error> {
                     login_shell,
                 } = e
                 {
+                    // the shell: in the popup, not with the terminal
+                    // handed over
+                    if login_shell && args.is_empty() && shells.show(&cwd).is_ok() {
+                        dirty = true;
+                        continue;
+                    }
                     // restore() leaves the cursor hidden: only dropping the
                     // terminal shows it again
                     let _ = terminal.show_cursor();

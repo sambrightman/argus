@@ -1,0 +1,633 @@
+//! A shell in a popup over the list, in the current repo, with its startup
+//! done ahead: bash is started in the background as soon as argus is, runs
+//! the login files (`/etc/profile`, `~/.bash_profile`…), then waits to be
+//! told where to start, so the prompt shows at once when it's asked for.
+//!
+//! The shell runs on a pty Alacritty's terminal library starts and reads
+//! (one thread each); its screen is drawn into the popup from that
+//! library's grid, and keys typed while the popup is up go to it, but for
+//! `C-]`, which hides it (the shell carries on; `!` there shows it again).
+//! A shell that exits goes, and a spare takes the next one's place.
+//!
+//! Waiting: a startup file of argus's (`--rcfile`) sources the login files
+//! and then reads a directory from a FIFO; argus writes the repo's path to
+//! it, the shell `cd`s there, and the file ends, so bash reads its history
+//! (after its startup files, as always: the history is that moment's, not
+//! the preload's) and shows its prompt. Other shells aren't preloaded:
+//! each starts when asked, as a login shell, in the popup all the same.
+
+use std::collections::HashMap;
+use std::io::Write as _;
+use std::os::fd::{AsFd, OwnedFd};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use alacritty_terminal::event::{Event, EventListener, WindowSize};
+use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
+use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::sync::FairMutex;
+use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::{Config, Term, TermMode};
+use alacritty_terminal::tty;
+use alacritty_terminal::vte::ansi::{Color as AColor, NamedColor};
+use crossbeam_channel::{Receiver, Sender, unbounded};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::Frame;
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::widgets::{Block, BorderType, Clear};
+
+/// The startup file a preloaded bash runs: a login shell's files, then a
+/// wait for the directory to start in (NUL-ended: any path will do).
+const RCFILE: &str = r#"[ -r /etc/profile ] && . /etc/profile
+for __argus_f in ~/.bash_profile ~/.bash_login ~/.profile; do
+  [ -r "$__argus_f" ] && { . "$__argus_f"; break; }
+done
+unset __argus_f
+IFS= read -r -d '' __argus_dir < "$ARGUS_WAKE"
+cd -- "$__argus_dir" || true
+unset __argus_dir ARGUS_WAKE
+"#;
+
+/// What the key that hides the popup is (`C-]`, telnet's escape). A
+/// terminal sends it as the byte 0x1d, which crossterm reads as `C-5` (as
+/// xterm's `C-5` sends it too).
+pub fn hides(k: &KeyEvent) -> bool {
+    matches!(k.code, KeyCode::Char(']' | '5')) && k.modifiers.contains(KeyModifiers::CONTROL)
+}
+
+/// The popup's area in the screen's.
+pub fn popup_area(screen: Rect) -> Rect {
+    let w = screen.width.saturating_sub(8).max(20).min(screen.width);
+    let h = screen.height.saturating_sub(4).max(6).min(screen.height);
+    Rect {
+        x: screen.x + (screen.width - w) / 2,
+        y: screen.y + (screen.height - h) / 2,
+        width: w,
+        height: h,
+    }
+}
+
+/// The terminal's size inside the popup's border.
+fn inner(area: Rect) -> (u16, u16) {
+    (
+        area.width.saturating_sub(2).max(1),
+        area.height.saturating_sub(2).max(1),
+    )
+}
+
+struct Size {
+    cols: usize,
+    lines: usize,
+}
+
+impl Dimensions for Size {
+    fn total_lines(&self) -> usize {
+        self.lines
+    }
+    fn screen_lines(&self) -> usize {
+        self.lines
+    }
+    fn columns(&self) -> usize {
+        self.cols
+    }
+}
+
+/// Sends what a shell's terminal says to argus's loop, saying which shell.
+#[derive(Clone)]
+struct Listener {
+    id: u64,
+    tx: Sender<(u64, Event)>,
+}
+
+impl EventListener for Listener {
+    fn send_event(&self, e: Event) {
+        let _ = self.tx.send((self.id, e));
+    }
+}
+
+/// One shell on its pty.
+struct Shell {
+    id: u64,
+    term: Arc<FairMutex<Term<Listener>>>,
+    to_pty: EventLoopSender,
+    /// The pty's own end, again: its size is set here, not by the event
+    /// loop (whose resizing exits the process when it fails).
+    pty: OwnedFd,
+    size: (u16, u16),
+    /// Where a preloaded shell waits to be told its directory, and the
+    /// folder holding it and its startup file; none once it's woken.
+    wake: Option<(PathBuf, PathBuf)>,
+}
+
+impl Shell {
+    fn spawn(
+        id: u64,
+        program: &str,
+        cwd: &Path,
+        preload: bool,
+        size: (u16, u16),
+        tx: &Sender<(u64, Event)>,
+    ) -> Result<Shell, String> {
+        let mut env = HashMap::from([
+            ("TERM".to_string(), "xterm-256color".to_string()),
+            ("COLORTERM".to_string(), "truecolor".to_string()),
+        ]);
+        let (args, wake) = if preload {
+            let dir = std::env::temp_dir().join(format!("argus-shell-{}-{id}", std::process::id()));
+            std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            let rc = dir.join("rc.bash");
+            std::fs::write(&rc, RCFILE).map_err(|e| format!("{}: {e}", rc.display()))?;
+            let fifo = dir.join("wake");
+            // (`mkfifo` the command: rustix has no mkfifo on macOS, and
+            // argus has no unsafe code to call libc's)
+            let made = std::process::Command::new("mkfifo")
+                .args(["-m", "600"])
+                .arg(&fifo)
+                .status()
+                .map_err(|e| format!("mkfifo: {e}"))?;
+            if !made.success() {
+                return Err(format!("mkfifo {}: {made}", fifo.display()));
+            }
+            env.insert("ARGUS_WAKE".into(), fifo.to_string_lossy().into_owned());
+            let args = vec![
+                "--rcfile".into(),
+                rc.to_string_lossy().into_owned(),
+                "-i".into(),
+            ];
+            (args, Some((fifo, dir)))
+        } else {
+            (vec!["-l".into()], None)
+        };
+        let opts = tty::Options {
+            shell: Some(tty::Shell::new(program.to_string(), args)),
+            working_directory: Some(cwd.to_path_buf()),
+            drain_on_exit: false,
+            env,
+        };
+        let ws = window_size(size);
+        let pty = tty::new(&opts, ws, id).map_err(|e| format!("{program}: {e}"))?;
+        let own = pty
+            .file()
+            .as_fd()
+            .try_clone_to_owned()
+            .map_err(|e| format!("{program}: {e}"))?;
+        let listener = Listener { id, tx: tx.clone() };
+        let dims = Size {
+            cols: size.0 as usize,
+            lines: size.1 as usize,
+        };
+        let term = Arc::new(FairMutex::new(Term::new(
+            Config::default(),
+            &dims,
+            listener.clone(),
+        )));
+        let ev = EventLoop::new(term.clone(), listener, pty, false, false)
+            .map_err(|e| format!("{program}: {e}"))?;
+        let to_pty = ev.channel();
+        ev.spawn();
+        Ok(Shell {
+            id,
+            term,
+            to_pty,
+            pty: own,
+            size,
+            wake,
+        })
+    }
+
+    /// The terminal made `size`, and the pty told (the shell gets SIGWINCH).
+    fn resize(&mut self, size: (u16, u16)) {
+        if size == self.size {
+            return;
+        }
+        self.size = size;
+        self.term.lock().resize(Size {
+            cols: size.0 as usize,
+            lines: size.1 as usize,
+        });
+        let _ = rustix::termios::tcsetwinsize(
+            &self.pty,
+            rustix::termios::Winsize {
+                ws_row: size.1,
+                ws_col: size.0,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            },
+        );
+    }
+
+    /// A preloaded shell told to start in `cwd` (in the background: if it's
+    /// still loading, the FIFO waits for it).
+    fn wake(&mut self, cwd: &Path) {
+        let Some((fifo, dir)) = self.wake.take() else {
+            return;
+        };
+        let mut path = cwd.as_os_str().as_encoded_bytes().to_vec();
+        path.push(0);
+        std::thread::spawn(move || {
+            if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(&fifo) {
+                let _ = f.write_all(&path);
+            }
+            let _ = std::fs::remove_dir_all(dir);
+        });
+    }
+
+    fn send(&self, bytes: Vec<u8>) {
+        let _ = self.to_pty.send(Msg::Input(bytes.into()));
+    }
+}
+
+impl Drop for Shell {
+    fn drop(&mut self) {
+        let _ = self.to_pty.send(Msg::Shutdown);
+        if let Some((_, dir)) = self.wake.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+fn window_size((cols, lines): (u16, u16)) -> WindowSize {
+    WindowSize {
+        num_lines: lines,
+        num_cols: cols,
+        cell_width: 1,
+        cell_height: 1,
+    }
+}
+
+/// The shells: a spare, loaded ahead, and those started, by repo.
+pub struct Shells {
+    program: String,
+    preload: bool,
+    spare: Option<Shell>,
+    open: HashMap<PathBuf, Shell>,
+    /// The repo whose shell is in the popup.
+    pub shown: Option<PathBuf>,
+    next: u64,
+    tx: Sender<(u64, Event)>,
+    rx: Receiver<(u64, Event)>,
+    /// The size the next spare is made (the popup's, last it was drawn).
+    size: (u16, u16),
+}
+
+impl Shells {
+    pub fn new(program: String, screen: Rect) -> Self {
+        let (tx, rx) = unbounded();
+        let preload = Path::new(&program).file_name().is_some_and(|n| n == "bash");
+        Shells {
+            program,
+            preload,
+            spare: None,
+            open: HashMap::new(),
+            shown: None,
+            next: 0,
+            tx,
+            rx,
+            size: inner(popup_area(screen)),
+        }
+    }
+
+    pub fn visible(&self) -> bool {
+        self.shown.is_some()
+    }
+
+    /// A spare started, loading in the background, if there's none.
+    pub fn preload(&mut self) -> Result<(), String> {
+        if !self.preload || self.spare.is_some() {
+            return Ok(());
+        }
+        let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from);
+        self.next += 1;
+        self.spare = Some(Shell::spawn(
+            self.next,
+            &self.program,
+            &home,
+            true,
+            self.size,
+            &self.tx,
+        )?);
+        Ok(())
+    }
+
+    /// The popup shown, with `cwd`'s shell: the one started there before,
+    /// or the spare woken there (another spare loading after it), or a
+    /// shell started there now.
+    pub fn show(&mut self, cwd: &Path) -> Result<(), String> {
+        if !self.open.contains_key(cwd) {
+            let shell = match self.spare.take() {
+                Some(mut s) => {
+                    s.resize(self.size);
+                    s.wake(cwd);
+                    s
+                }
+                None => {
+                    self.next += 1;
+                    let mut s =
+                        Shell::spawn(self.next, &self.program, cwd, false, self.size, &self.tx)?;
+                    s.wake = None;
+                    s
+                }
+            };
+            self.open.insert(cwd.to_path_buf(), shell);
+            self.preload()?;
+        }
+        self.shown = Some(cwd.to_path_buf());
+        Ok(())
+    }
+
+    /// What the shells' terminals said, handled: whether the popup needs
+    /// drawing again.
+    pub fn pump(&mut self) -> bool {
+        let mut dirty = false;
+        while let Ok((id, e)) = self.rx.try_recv() {
+            let shell = self
+                .open
+                .values()
+                .chain(self.spare.as_ref())
+                .find(|s| s.id == id);
+            match e {
+                Event::Wakeup | Event::MouseCursorDirty | Event::CursorBlinkingChange => {
+                    dirty |= self.is_shown(id)
+                }
+                Event::PtyWrite(text) => {
+                    if let Some(s) = shell {
+                        s.send(text.into_bytes())
+                    }
+                }
+                Event::TextAreaSizeRequest(reply) => {
+                    if let Some(s) = shell {
+                        s.send(reply(window_size(s.size)).into_bytes())
+                    }
+                }
+                Event::ChildExit(_) | Event::Exit => {
+                    dirty |= self.is_shown(id);
+                    self.open.retain(|_, s| s.id != id);
+                    if self.spare.as_ref().is_some_and(|s| s.id == id) {
+                        // (a spare that ended while loading isn't started
+                        // again: its startup files would end it again)
+                        self.spare = None;
+                        self.preload = false;
+                    }
+                    if self
+                        .shown
+                        .as_ref()
+                        .is_some_and(|p| !self.open.contains_key(p))
+                    {
+                        self.shown = None;
+                    }
+                }
+                _ => {}
+            }
+        }
+        dirty
+    }
+
+    fn is_shown(&self, id: u64) -> bool {
+        self.shown
+            .as_ref()
+            .and_then(|p| self.open.get(p))
+            .is_some_and(|s| s.id == id)
+    }
+
+    /// A key typed with the popup up: `C-]` hides it, the rest go to the
+    /// shell.
+    pub fn key(&mut self, k: KeyEvent) {
+        if hides(&k) {
+            self.shown = None;
+            return;
+        }
+        let Some(s) = self.shown.as_ref().and_then(|p| self.open.get(p)) else {
+            return;
+        };
+        let app_cursor = s.term.lock().mode().contains(TermMode::APP_CURSOR);
+        if let Some(bytes) = encode(k, app_cursor) {
+            s.send(bytes);
+        }
+    }
+
+    /// The popup drawn over `screen`, the shell resized to fit it.
+    pub fn draw(&mut self, f: &mut Frame, screen: Rect) {
+        let area = popup_area(screen);
+        self.size = inner(area);
+        let size = self.size;
+        let Some(path) = self.shown.clone() else {
+            return;
+        };
+        let Some(s) = self.open.get_mut(&path) else {
+            return;
+        };
+        s.resize(size);
+        f.render_widget(Clear, area);
+        let title = format!(" {} ", argus_core::paths::contract_tilde(&path));
+        let block = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .title(title)
+            .title_bottom(" C-] hides ");
+        let inside = block.inner(area);
+        f.render_widget(block, area);
+        let term = s.term.lock();
+        let content = term.renderable_content();
+        let offset = content.display_offset as i32;
+        let buf = f.buffer_mut();
+        for c in content.display_iter {
+            let line = c.point.line.0 + offset;
+            let col = c.point.column.0;
+            if line < 0 || line as u16 >= inside.height || col as u16 >= inside.width {
+                continue;
+            }
+            if c.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                continue;
+            }
+            let (x, y) = (inside.x + col as u16, inside.y + line as u16);
+            let Some(cell) = buf.cell_mut((x, y)) else {
+                continue;
+            };
+            let mut sym = String::from(if c.flags.contains(Flags::HIDDEN) {
+                ' '
+            } else {
+                c.c
+            });
+            if let Some(zw) = c.zerowidth() {
+                sym.extend(zw);
+            }
+            cell.set_symbol(&sym);
+            cell.set_style(style(c.fg, c.bg, c.flags));
+        }
+        let cursor = content.cursor.point;
+        let shown = term.mode().contains(TermMode::SHOW_CURSOR) && offset == 0;
+        let (cl, cc) = (cursor.line.0, cursor.column.0 as u16);
+        if shown && cl >= 0 && (cl as u16) < inside.height && cc < inside.width {
+            f.set_cursor_position((inside.x + cc, inside.y + cl as u16));
+        }
+    }
+}
+
+fn color(c: AColor) -> Color {
+    match c {
+        AColor::Spec(rgb) => Color::Rgb(rgb.r, rgb.g, rgb.b),
+        AColor::Indexed(i) => Color::Indexed(i),
+        AColor::Named(n) => {
+            let n = n as usize;
+            let dim = NamedColor::DimBlack as usize;
+            match n {
+                0..=15 => Color::Indexed(n as u8),
+                _ if (dim..dim + 8).contains(&n) => Color::Indexed((n - dim) as u8),
+                _ => Color::Reset,
+            }
+        }
+    }
+}
+
+fn style(fg: AColor, bg: AColor, flags: Flags) -> Style {
+    let (mut fg, mut bg) = (color(fg), color(bg));
+    if flags.contains(Flags::INVERSE) {
+        std::mem::swap(&mut fg, &mut bg);
+        // (the default colours swapped: the terminal's own, reversed)
+        if fg == Color::Reset && bg == Color::Reset {
+            return Style::default().add_modifier(Modifier::REVERSED);
+        }
+    }
+    let mut m = Modifier::empty();
+    for (flag, modifier) in [
+        (Flags::BOLD, Modifier::BOLD),
+        (Flags::ITALIC, Modifier::ITALIC),
+        (Flags::DIM, Modifier::DIM),
+        (Flags::STRIKEOUT, Modifier::CROSSED_OUT),
+    ] {
+        if flags.contains(flag) {
+            m |= modifier;
+        }
+    }
+    if flags.intersects(Flags::ALL_UNDERLINES) {
+        m |= Modifier::UNDERLINED;
+    }
+    Style::default().fg(fg).bg(bg).add_modifier(m)
+}
+
+/// The bytes a terminal sends for `k` (xterm's), the arrows as the
+/// application asked (`app_cursor`: `ESC O A` rather than `ESC [ A`).
+pub fn encode(k: KeyEvent, app_cursor: bool) -> Option<Vec<u8>> {
+    let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = k.modifiers.contains(KeyModifiers::ALT);
+    let shift = k.modifiers.contains(KeyModifiers::SHIFT);
+    // xterm's modifier parameter: 1 + shift 1, alt 2, ctrl 4
+    let m = 1 + shift as u8 + 2 * alt as u8 + 4 * ctrl as u8;
+    let csi = |end: char| -> Vec<u8> {
+        if m > 1 {
+            format!("\x1b[1;{m}{end}").into_bytes()
+        } else if app_cursor {
+            format!("\x1bO{end}").into_bytes()
+        } else {
+            format!("\x1b[{end}").into_bytes()
+        }
+    };
+    let tilde = |n: u8| -> Vec<u8> {
+        if m > 1 {
+            format!("\x1b[{n};{m}~").into_bytes()
+        } else {
+            format!("\x1b[{n}~").into_bytes()
+        }
+    };
+    let mut out = match k.code {
+        KeyCode::Char(c) if ctrl => {
+            let b = match c.to_ascii_lowercase() {
+                c @ 'a'..='z' => c as u8 - b'a' + 1,
+                ' ' | '@' | '2' => 0,
+                '[' | '3' => 0x1b,
+                '\\' | '4' => 0x1c,
+                ']' | '5' => 0x1d,
+                '^' | '6' => 0x1e,
+                '_' | '-' | '7' => 0x1f,
+                '?' | '8' => 0x7f,
+                _ => return None,
+            };
+            vec![b]
+        }
+        KeyCode::Char(c) => c.to_string().into_bytes(),
+        KeyCode::Enter => vec![b'\r'],
+        KeyCode::Tab => vec![b'\t'],
+        KeyCode::BackTab => b"\x1b[Z".to_vec(),
+        KeyCode::Backspace => vec![if ctrl { 0x08 } else { 0x7f }],
+        KeyCode::Esc => vec![0x1b],
+        KeyCode::Up => return Some(csi('A')),
+        KeyCode::Down => return Some(csi('B')),
+        KeyCode::Right => return Some(csi('C')),
+        KeyCode::Left => return Some(csi('D')),
+        KeyCode::Home => return Some(csi('H')),
+        KeyCode::End => return Some(csi('F')),
+        KeyCode::Insert => return Some(tilde(2)),
+        KeyCode::Delete => return Some(tilde(3)),
+        KeyCode::PageUp => return Some(tilde(5)),
+        KeyCode::PageDown => return Some(tilde(6)),
+        KeyCode::F(n @ 1..=4) => {
+            let end = (b'P' + n - 1) as char;
+            return Some(if m > 1 {
+                format!("\x1b[1;{m}{end}").into_bytes()
+            } else {
+                format!("\x1bO{end}").into_bytes()
+            });
+        }
+        KeyCode::F(n @ 5..=12) => {
+            let code = [15, 17, 18, 19, 20, 21, 23, 24][(n - 5) as usize];
+            return Some(tilde(code));
+        }
+        _ => return None,
+    };
+    if alt {
+        out.insert(0, 0x1b);
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn k(code: KeyCode, m: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(code, m)
+    }
+
+    #[test]
+    fn keys_are_sent_as_xterm_sends_them() {
+        let none = KeyModifiers::NONE;
+        let ctrl = KeyModifiers::CONTROL;
+        let alt = KeyModifiers::ALT;
+        let cases: &[(KeyEvent, bool, &[u8])] = &[
+            (k(KeyCode::Char('a'), none), false, b"a"),
+            (k(KeyCode::Char('é'), none), false, "é".as_bytes()),
+            (k(KeyCode::Char('c'), ctrl), false, b"\x03"),
+            (k(KeyCode::Char(' '), ctrl), false, b"\x00"),
+            (k(KeyCode::Char('b'), alt), false, b"\x1bb"),
+            (k(KeyCode::Enter, none), false, b"\r"),
+            (k(KeyCode::Backspace, none), false, b"\x7f"),
+            (k(KeyCode::Up, none), false, b"\x1b[A"),
+            (k(KeyCode::Up, none), true, b"\x1bOA"),
+            (k(KeyCode::Left, ctrl), true, b"\x1b[1;5D"),
+            (k(KeyCode::Delete, none), false, b"\x1b[3~"),
+            (
+                k(KeyCode::PageDown, KeyModifiers::SHIFT),
+                false,
+                b"\x1b[6;2~",
+            ),
+            (k(KeyCode::F(1), none), false, b"\x1bOP"),
+            (k(KeyCode::F(5), none), false, b"\x1b[15~"),
+            (k(KeyCode::BackTab, KeyModifiers::SHIFT), false, b"\x1b[Z"),
+        ];
+        for (key, app, want) in cases {
+            assert_eq!(encode(*key, *app).as_deref(), Some(*want), "{key:?}");
+        }
+        assert!(hides(&k(KeyCode::Char(']'), ctrl)));
+        assert!(hides(&k(KeyCode::Char('5'), ctrl)));
+        assert!(!hides(&k(KeyCode::Char(']'), none)));
+    }
+
+    #[test]
+    fn the_popup_fits_the_screen_with_a_margin() {
+        let a = popup_area(Rect::new(0, 0, 100, 40));
+        assert_eq!((a.x, a.y, a.width, a.height), (4, 2, 92, 36));
+        assert_eq!(inner(a), (90, 34));
+        let tiny = popup_area(Rect::new(0, 0, 10, 4));
+        assert!(tiny.width <= 10 && tiny.height <= 4);
+    }
+}
