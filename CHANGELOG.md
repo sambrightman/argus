@@ -9,6 +9,10 @@ Releasing).
 <!-- next-header -->
 ## Unreleased - ReleaseDate
 
+**Full Changelog**: https://github.com/sambrightman/argus/compare/v0.6.1...HEAD
+
+## 0.6.1 - 2026-12-10
+
 ### New
 
 - In the TUI, a repo's details end as magit's status does: `unpushed (n)`, the current branch's commits on no remote, then `recent commits`, the newest 10 from HEAD. Both are open until folded (`Tab` on the heading), and each commit unfolds into its message and files.
@@ -17,7 +21,7 @@ Releasing).
 
 - A failure's message in the TUI said `$` shows the log; it's `v $` since the process log moved into the View menu.
 
-**Full Changelog**: https://github.com/sambrightman/argus/compare/v0.6.0...HEAD
+**Full Changelog**: https://github.com/sambrightman/argus/compare/v0.6.0...v0.6.1
 
 ## 0.6.0 - 2026-12-07
 
