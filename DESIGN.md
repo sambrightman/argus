@@ -1157,6 +1157,71 @@ rendering is snapshot-tested via `TestBackend`.
   another move. Written only by argus's own fetches: one by hand neither
   asks nor records (a fetch with your `followRemoteHEAD` moving the HEAD
   isn't seen as a move, so no `rename-to-default` then).
+* **The shell popup** (`shell.rs`). `!` opens the repo's shell in a
+  terminal inside argus, over the list, rather than handing the terminal
+  over: to look slick, and so a shell can be started ahead (below).
+  * **The terminal is alacritty_terminal's** (pinned, `=0.26.0`; its
+    source checked against its tag): its pty (`tty::new`: the shell
+    started as a session of its own on it), its event loop (a thread a
+    shell, reading the pty, answering the shell's queries), and its grid,
+    which argus draws into the popup. vt100 was the alternative, with a
+    simpler API, but Alacritty's is the emulator people use daily with
+    vim, tmux and the rest. The pty's size is set by argus on a copy of
+    its descriptor (`tcsetwinsize`), not by the event loop, whose
+    resizing exits the process when it fails. `mkfifo` is run as a
+    command: rustix has none on macOS, and argus has no unsafe code.
+  * **App owns the popup** (`Mode::Shell`, `App::shells`, the shells
+    open): keys in it go to the shell (`Effect::ShellKey`) but `C-]`, a
+    prefix (tmux's way: it takes no other key from the shell): then `C-]`
+    or `Esc` hides it, arrows resize it, Shift-arrows move it, `z`
+    maximises it (`Place`, saved as `[ui] shell_popup_place`), anything
+    else is the shell's. The run loop only carries out what App asks
+    (`ShowShell`, `ShellKey`, `RestartShell`) and says when a shell ends
+    (`Msg::ShellEnded`) or can't be started (`Msg::ShellFailed`: the
+    terminal's handed over instead). Quitting with shells open asks
+    first: it hangs up on them.
+  * **The old way stays** (`o S`, `[ui] shell_popup = false`): the popup
+    can't show images, pass a clipboard write (OSC 52) on, or take every
+    key a terminal can send (the kitty keyboard protocol).
+  * **bash is started ahead** (a spare, when argus starts; another when
+    one's shown): `--rcfile` an argus file (`shell-rc.bash`) that runs
+    the login files and waits on a FIFO for the directory to start in,
+    so the prompt shows at once (a 300ms profile: 50ms to the prompt).
+    argus holds the FIFO open, read and write, so the shell's open of it
+    never blocks; dropping a spare removes the FIFO's path, then closes
+    it: a shell that opened it reads nothing and exits, one that hadn't
+    finds none and exits (bash 3.2 ignores SIGHUP blocked on a FIFO's
+    open; closed first, a shell opening it after would wait for ever).
+    Spares' folders (`argus-shell-<pid>-<n>` in the temp directory,
+    0700, made new) are removed when their argus is gone, at startup:
+    one killed leaves them, with copies of the history in them.
+  * **Its history is as if it had started when shown.** bash reads its
+    history after its startup files, so it would be read when shown,
+    taking most of the wait with a large one (93ms for 500,000 entries).
+    The startup file reads it while waiting, from a copy, leaving
+    HISTFILE blank for bash's own read (nothing read, nothing written
+    while blank). Shown, argus copies the file again and compares (in
+    Rust: a fork of a shell holding a large history takes ~100ms) and
+    sends a letter before the directory: `u` the same (nothing more to
+    read: ~1ms), `n` only added to (just that read, `history -n` from
+    argus's copy: ~20ms), `r` anything else (rewritten, trimmed: read
+    whole, as bash would). `history -n` runs with histappend on, or bash
+    counts the lines it reads as typed this session and writes them
+    again on exit (`builtins/history.def` says so). Only from bash 4.4:
+    before it, bash keeps its place in the file as the entries in
+    memory rather than the lines read, so `-n` starts at the wrong line
+    with timestamps, multi-line entries or a small HISTSIZE.
+    `shell_history_tests.rs` runs 29 cases (other shells appending,
+    trimming, rewriting or replacing the file meanwhile; ending with
+    exit, a hangup, or the spare dropped while loading or waiting; both
+    histappends, timestamps, PROMPT_COMMAND as a string or array) on
+    each bash, with this file and with the same file without its history
+    handling, and compares the history file and the list in memory byte
+    for byte. `scripts/test-bash-versions.sh` builds bash 4.0 to 5.2 to
+    run them on. A file trimmed by another shell (HISTFILESIZE reached)
+    is read whole: reading only what's new would need argus to count
+    entries as readline does (timestamps, multi-line entries), for ~20ms
+    at 150,000 entries; not yet.
 
 ## 8a. Build and test setup
 

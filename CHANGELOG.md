@@ -9,6 +9,15 @@ Releasing).
 <!-- next-header -->
 ## Unreleased - ReleaseDate
 
+### Upgrading from 0.6.1
+
+- `!` (and `o s`) now opens the shell in a popup over the list, a terminal inside argus, rather than handing the terminal over. `o S` hands it over as before; `[ui] shell_popup = false` makes `!` do so too. `C-]` is the popup's own key (then `C-]` or `Esc` hides it), so it isn't passed to the shell.
+
+### New
+
+- The shell popup (`!`): the repo's shell in a terminal inside argus, kept while it's hidden (`!` there shows it again). After `C-]`: `C-]` or `Esc` hides it, arrows resize it, Shift-arrows move it, `z` maximises it, each kept as `[ui] shell_popup_place`. Shift-PgUp and PgDn scroll back (Shift-Home and End to the top and bottom). Quitting with shells open asks first.
+- bash is started ahead for the popup, as argus starts, so its prompt shows at once (500,000 history entries: ~20ms rather than ~100ms when other shells have added to it since; ~1ms when they haven't). Its history is exactly as if it had started when it's shown, lines other shells saved meanwhile included (bash 4.4 and later; earlier ones read their history when shown). `o R` starts it again, after a change to the environment or the login files; `[ui] preload_shell = false` starts it when it's opened instead.
+
 **Full Changelog**: https://github.com/sambrightman/argus/compare/v0.6.1...HEAD
 
 ## 0.6.1 - 2026-12-10

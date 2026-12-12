@@ -14,7 +14,8 @@
 //! written twice).
 //!
 //! The bashes: `/bin/bash` and the first `bash` on PATH, or those listed in
-//! `ARGUS_TEST_BASHES` (colon-separated: other versions built to try).
+//! `ARGUS_TEST_BASHES` (colon-separated: `scripts/test-bash-versions.sh`
+//! builds bash 4.0 to 5.2 and runs these on them).
 
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};

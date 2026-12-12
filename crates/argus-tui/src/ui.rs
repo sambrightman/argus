@@ -843,7 +843,10 @@ pub fn help_lines() -> Vec<(String, String)> {
         ("H", "toggle hidden repos"),
         ("g C-l", "refresh statuses"),
         ("R", "rescan roots"),
-        ("!", "shell in repo"),
+        (
+            "!",
+            "shell in repo, in a popup (C-] then: C-]/Esc hide, arrows size, S-arrows move, z max)",
+        ),
         ("? h", "help"),
         ("q C-c", "quit"),
     ]

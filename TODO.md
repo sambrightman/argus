@@ -102,9 +102,28 @@ deferred.
 
 ## Next steps
 
-- **zsh and fish in the shell popup, started ahead as bash is** (prototype
-  on the `popup-shell` branch: today only bash is preloaded; others start
-  when `!` is pressed). Each needs its own wait for the directory after
+- **The shell popup, next:** drawn as the shell writes (the loop looks
+  every 8ms while it's up: a wake from the shell's thread would idle
+  and answer sooner); paste passed through (bracketed); the mouse (wheel
+  to scroll back, selection to copy: alacritty_terminal has selection and
+  regex search); the cursor's shape; repos with a shell open marked in
+  the list; quitting asks only when a shell's running something, not at
+  its prompt. bash started ahead runs the login files as a login shell
+  does, but isn't one (`shopt login_shell` is off, `$0` is `bash`), and
+  alacritty_terminal sets `ALACRITTY_WINDOW_ID` and `WINDOWID` in it:
+  say so, or set them right.
+- **A history trimmed meanwhile, read in part** (the shell popup): when
+  another shell's trimmed the history file (HISTFILESIZE reached: with
+  a limited history that's full, nearly always), the preloaded bash
+  reads it whole (~25ms at 150,000 entries, ~75ms at 500,000) where an
+  added-to one reads only what's new (~7ms, ~20ms). Reading only what's
+  new would need argus to count the entries in the lines trimmed as
+  readline does (timestamps, multi-line entries), drop that many from
+  memory (HISTSIZE lowered for a moment), and keep bash's place in the
+  file right for a later `history -n` (5.1 counts timestamp lines
+  differently from 4.4 and 5.0).
+- **zsh and fish in the shell popup, started ahead as bash is** (today
+  only bash is preloaded; others start when `!` is pressed). Each needs its own wait for the directory after
   its login files (zsh: a `ZDOTDIR` whose `.zshrc` sources the user's and
   then reads the FIFO; fish: `--init-command`), and its own history
   handling: zsh reads `HISTFILE` itself at startup (`fc -R`; with
