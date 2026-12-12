@@ -28,7 +28,7 @@ use std::sync::Arc;
 
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
-use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config, Term, TermMode};
@@ -124,6 +124,32 @@ pub fn remove_stale(temp: &Path) -> Vec<PathBuf> {
         }
     }
     removed
+}
+
+/// How `k` scrolls the popup's view, if it does: Shift with PgUp and PgDn
+/// by the page, with Home and End to the top and bottom, as in Alacritty;
+/// not while the program shows the alternate screen (vim, less: it has no
+/// scrollback, and they take those keys themselves).
+pub fn scrolls(k: &KeyEvent, alt_screen: bool) -> Option<Scroll> {
+    if alt_screen || k.modifiers != KeyModifiers::SHIFT {
+        return None;
+    }
+    Some(match k.code {
+        KeyCode::PageUp => Scroll::PageUp,
+        KeyCode::PageDown => Scroll::PageDown,
+        KeyCode::Home => Scroll::Top,
+        KeyCode::End => Scroll::Bottom,
+        _ => return None,
+    })
+}
+
+/// What the popup's border says at the bottom: the keys, and how far back
+/// the view is.
+fn hint(up: usize) -> String {
+    match up {
+        0 => " Shift-PgUp scrolls · C-] hides ".into(),
+        n => format!(" {n} lines up · Shift-End to the bottom · C-] hides "),
+    }
 }
 
 /// What the key that hides the popup is (`C-]`, telnet's escape). A
@@ -526,13 +552,22 @@ impl Shells {
         (dirty, ended)
     }
 
-    /// A key typed in the popup, for `repo`'s shell.
+    /// A key typed in the popup, for `repo`'s shell: one that scrolls
+    /// (see [`scrolls`]) scrolls its view; the rest go to it, the view
+    /// back at the bottom first, as a terminal's is.
     pub fn key(&mut self, repo: &Path, k: KeyEvent) {
         let Some(s) = self.open.get(repo) else {
             return;
         };
-        let app_cursor = s.term.lock().mode().contains(TermMode::APP_CURSOR);
-        if let Some(bytes) = encode(k, app_cursor) {
+        let mut term = s.term.lock();
+        let mode = *term.mode();
+        if let Some(by) = scrolls(&k, mode.contains(TermMode::ALT_SCREEN)) {
+            term.scroll_display(by);
+            return;
+        }
+        if let Some(bytes) = encode(k, mode.contains(TermMode::APP_CURSOR)) {
+            term.scroll_display(Scroll::Bottom);
+            drop(term);
             s.send(bytes);
         }
     }
@@ -551,7 +586,7 @@ impl Shells {
         let block = Block::bordered()
             .border_type(BorderType::Rounded)
             .title(title)
-            .title_bottom(" C-] hides ");
+            .title_bottom(hint(s.term.lock().grid().display_offset()));
         let inside = block.inner(area);
         f.render_widget(block, area);
         let term = s.term.lock();
@@ -848,6 +883,63 @@ mod tests {
         assert!(t.join(format!("argus-shell-{dead}-3")).is_symlink());
         // nothing there: nothing done
         assert!(remove_stale(&t.join("absent")).is_empty());
+    }
+
+    #[test]
+    fn shift_with_the_page_keys_scrolls_but_not_on_the_alternate_screen() {
+        let (none, shift) = (KeyModifiers::NONE, KeyModifiers::SHIFT);
+        // (Scroll has no PartialEq)
+        let scrolled = |code, m, alt| scrolls(&k(code, m), alt).map(|s| format!("{s:?}"));
+        for (code, by) in [
+            (KeyCode::PageUp, Scroll::PageUp),
+            (KeyCode::PageDown, Scroll::PageDown),
+            (KeyCode::Home, Scroll::Top),
+            (KeyCode::End, Scroll::Bottom),
+        ] {
+            assert_eq!(scrolled(code, shift, false), Some(format!("{by:?}")));
+            // the program's, on the alternate screen; and unshifted, or
+            // with more than Shift
+            assert_eq!(scrolled(code, shift, true), None);
+            assert_eq!(scrolled(code, none, false), None);
+            assert_eq!(scrolled(code, shift | KeyModifiers::CONTROL, false), None);
+        }
+        assert_eq!(scrolled(KeyCode::Up, shift, false), None);
+        assert!(hint(0).contains("Shift-PgUp scrolls"));
+        assert!(hint(120).contains("120 lines up"));
+    }
+
+    /// On a live terminal: Shift-PgUp scrolls the view back through what
+    /// scrolled off, and a key for the shell brings it back to the bottom.
+    /// (The "shell" prints 300 lines and waits: no profile, no history.)
+    #[test]
+    fn shift_page_up_scrolls_back_and_typing_comes_back_down() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let prog = dir.path().join("prints-and-waits");
+        std::fs::write(&prog, "#!/bin/sh\nseq 1 300\nexec cat\n").unwrap();
+        std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut shells = Shells::new(
+            prog.to_string_lossy().into_owned(),
+            false,
+            Rect::new(0, 0, 80, 24),
+        );
+        let cwd = dir.path();
+        shells.show(cwd).unwrap();
+        let state = |shells: &Shells| {
+            let term = shells.open[cwd].term.lock();
+            (term.grid().history_size(), term.grid().display_offset())
+        };
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while state(&shells).0 < 250 {
+            assert!(std::time::Instant::now() < until, "the output never came");
+            shells.pump(Some(cwd));
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(state(&shells).1, 0);
+        shells.key(cwd, k(KeyCode::PageUp, KeyModifiers::SHIFT));
+        assert!(state(&shells).1 > 0, "scrolled back");
+        shells.key(cwd, k(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert_eq!(state(&shells).1, 0, "back at the bottom");
     }
 
     #[test]
