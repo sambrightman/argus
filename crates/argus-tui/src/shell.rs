@@ -88,6 +88,44 @@ fn history_letter(dir: &Path) -> char {
     }
 }
 
+/// The folders of preloaded shells (`argus-shell-<pid>-<n>`) in `temp`
+/// that an argus no longer running left, removed: an argus that was killed
+/// leaves them, with the copies of the history in them. Only folders (not
+/// links) of this user's whose name says which argus made them, when no
+/// process of this user's has that id: a live argus's are never touched
+/// (and if its id's been taken by another of this user's processes since,
+/// its folder waits for a later run).
+/// The folders removed.
+pub fn remove_stale(temp: &Path) -> Vec<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let me = rustix::process::getuid().as_raw();
+    let Ok(entries) = std::fs::read_dir(temp) else {
+        return vec![];
+    };
+    let mut removed = vec![];
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let Some(pid) = name
+            .to_str()
+            .and_then(|n| n.strip_prefix("argus-shell-"))
+            .and_then(|rest| rest.split_once('-'))
+            .filter(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|(pid, _)| pid.parse::<i32>().ok())
+            .and_then(rustix::process::Pid::from_raw)
+        else {
+            continue;
+        };
+        let path = e.path();
+        let ours = std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir() && m.uid() == me);
+        // (no such process, or another user's: not the argus that made it)
+        let gone = rustix::process::test_kill_process(pid).is_err();
+        if ours && gone && std::fs::remove_dir_all(&path).is_ok() {
+            removed.push(path);
+        }
+    }
+    removed
+}
+
 /// What the key that hides the popup is (`C-]`, telnet's escape). A
 /// terminal sends it as the byte 0x1d, which crossterm reads as `C-5` (as
 /// xterm's `C-5` sends it too).
@@ -760,6 +798,56 @@ mod tests {
         std::fs::remove_file(&hist).unwrap();
         assert_eq!(history_letter(&dir), 'r');
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn only_folders_of_arguses_no_longer_running_are_removed() {
+        let temp = tempfile::tempdir().unwrap();
+        let t = temp.path();
+        // an id no process has: a child's, waited for
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let dead = child.id();
+        child.wait().unwrap();
+        let live = std::process::id();
+        let dir = |name: &str| {
+            let p = t.join(name);
+            std::fs::create_dir(&p).unwrap();
+            std::fs::write(p.join("hist.snap"), "secret\n").unwrap();
+            p
+        };
+        let mut stale = vec![
+            dir(&format!("argus-shell-{dead}-1")),
+            dir(&format!("argus-shell-{dead}-12")),
+        ];
+        // one whose id is another user's process now (1: root's init),
+        // unless the tests run as root
+        let init = rustix::process::Pid::from_raw(1).unwrap();
+        if rustix::process::test_kill_process(init) == Err(rustix::io::Errno::PERM) {
+            stale.push(dir("argus-shell-1-1"));
+        }
+        stale.sort();
+        let kept = [
+            dir(&format!("argus-shell-{live}-1")),
+            dir(&format!("argus-shell-{dead}-")),
+            dir(&format!("argus-shell-{dead}-x")),
+            dir(&format!("argus-shell-x-{dead}")),
+            dir(&format!("argus-shellx-{dead}-1")),
+            dir(&format!("other-{dead}-1")),
+        ];
+        // a file, and a link to a folder, named as a dead argus's
+        std::fs::write(t.join(format!("argus-shell-{dead}-2")), "").unwrap();
+        let target = dir("target");
+        std::os::unix::fs::symlink(&target, t.join(format!("argus-shell-{dead}-3"))).unwrap();
+        let mut removed = remove_stale(t);
+        removed.sort();
+        assert_eq!(removed, stale);
+        assert!(stale.iter().all(|p| !p.exists()));
+        assert!(kept.iter().all(|p| p.join("hist.snap").exists()));
+        assert!(t.join(format!("argus-shell-{dead}-2")).is_file());
+        assert!(target.join("hist.snap").exists());
+        assert!(t.join(format!("argus-shell-{dead}-3")).is_symlink());
+        // nothing there: nothing done
+        assert!(remove_stale(&t.join("absent")).is_empty());
     }
 
     #[test]

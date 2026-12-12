@@ -95,7 +95,11 @@ pub fn run(mut ws: Workspace, opts: Options) -> Result<(), Error> {
     let mut terminal = init_terminal(&rt.panics);
     app.scanning = true;
     rt.exec(&mut app, Effect::Scan);
-    // the shell `!` opens in a popup, its startup done ahead (bash's)
+    // the shell `!` opens in a popup, its startup done ahead (bash's); the
+    // folders of spares an argus that was killed left go first
+    for gone in shell::remove_stale(&std::env::temp_dir()) {
+        argus_core::trace::note(|| format!("removed {}, left by an argus gone", gone.display()));
+    }
     let screen = terminal.size()?;
     let ui = &app.ws.config.ui;
     let mut shells = shell::Shells::new(
