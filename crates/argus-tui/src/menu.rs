@@ -320,6 +320,11 @@ impl MenuId {
                         "shell, the terminal handed over",
                         Action::ShellTerminal,
                     ),
+                    item(
+                        'R',
+                        "restart the shell started ahead (after a change to the environment or login files)",
+                        Action::RestartShell,
+                    ),
                     item('g', "git UI (tools.git_ui)", Action::GitUi),
                     item('e', "editor", Action::Editor),
                     item('w', "forge page in browser", Action::Browse),

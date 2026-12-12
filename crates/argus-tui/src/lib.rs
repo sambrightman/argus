@@ -219,6 +219,10 @@ pub fn run(mut ws: Workspace, opts: Options) -> Result<(), Error> {
                     }
                 } else if let Effect::ShellKey { repo, key } = e {
                     shells.key(&repo, key);
+                } else if matches!(e, Effect::RestartShell) {
+                    if let Err(e) = shells.restart() {
+                        app.report_error(format!("shell: {e}"));
+                    }
                 } else if let Effect::Suspend {
                     program,
                     args,
@@ -921,7 +925,10 @@ impl Runtime {
                 });
             }
             // (the run loop's: they need the terminal)
-            e @ (Effect::Suspend { .. } | Effect::ShowShell { .. } | Effect::ShellKey { .. }) => {
+            e @ (Effect::Suspend { .. }
+            | Effect::ShowShell { .. }
+            | Effect::ShellKey { .. }
+            | Effect::RestartShell) => {
                 return vec![e];
             }
         }

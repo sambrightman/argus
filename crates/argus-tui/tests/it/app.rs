@@ -14369,3 +14369,32 @@ fn the_details_end_with_the_unpushed_commits_then_the_recent_ones() {
         "{empty:?}"
     );
 }
+
+/// `o R` starts the shell started ahead again, with what's changed since;
+/// it says why not when none is (no popup, no preloading, not bash).
+#[test]
+fn the_shell_started_ahead_is_restarted_when_there_is_one() {
+    let restart = |config: &str| {
+        let (_sb, mut app) = setup(config);
+        let fx = app.act(Action::RestartShell);
+        (fx, app.message.map(|m| m.0).unwrap_or_default())
+    };
+    let (fx, said) = restart("[tools]\nshell = '/bin/bash'\n");
+    assert_eq!(fx, vec![Effect::RestartShell]);
+    assert!(said.contains("exit for new ones"), "{said}");
+    for (config, why) in [
+        (
+            "[tools]\nshell = '/bin/bash'\n[ui]\nshell_popup = false\n",
+            "[ui] shell_popup",
+        ),
+        (
+            "[tools]\nshell = '/bin/bash'\n[ui]\npreload_shell = false\n",
+            "[ui] preload_shell",
+        ),
+        ("[tools]\nshell = '/bin/zsh'\n", "only bash"),
+    ] {
+        let (fx, said) = restart(config);
+        assert!(fx.is_empty(), "{config}: {fx:?}");
+        assert!(said.contains(why), "{config}: {said}");
+    }
+}

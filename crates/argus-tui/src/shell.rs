@@ -156,6 +156,12 @@ fn hint(up: usize, prefixed: bool) -> String {
     }
 }
 
+/// Whether `program` is a bash, which is started ahead (the others when
+/// they're opened).
+pub fn is_bash(program: &str) -> bool {
+    Path::new(program).file_name().is_some_and(|n| n == "bash")
+}
+
 /// Whether `k` is `C-]` (telnet's escape), which the popup keeps for
 /// itself: it hides it, or moves or resizes it (see [`Place::after`]). A
 /// terminal sends it as the byte 0x1d, which crossterm reads as `C-5` (as
@@ -529,6 +535,9 @@ fn window_size((cols, lines): (u16, u16)) -> WindowSize {
 /// The shells: a spare, loaded ahead, and those started, by repo.
 pub struct Shells {
     program: String,
+    /// Whether spares are started ahead (bash, `[ui] preload_shell`), and
+    /// whether they are now (not after one ended while loading).
+    preloads: bool,
     preload: bool,
     spare: Option<Shell>,
     open: HashMap<PathBuf, Shell>,
@@ -544,9 +553,10 @@ impl Shells {
     /// it's bash), the popup sized for `screen`.
     pub fn new(program: String, preload: bool, popup: Rect) -> Self {
         let (tx, rx) = unbounded();
-        let preload = preload && Path::new(&program).file_name().is_some_and(|n| n == "bash");
+        let preload = preload && is_bash(&program);
         Shells {
             program,
+            preloads: preload,
             preload,
             spare: None,
             open: HashMap::new(),
@@ -555,6 +565,15 @@ impl Shells {
             rx,
             size: inner(popup),
         }
+    }
+
+    /// The spare there is dropped and another started: what's changed
+    /// since (the environment, the login files) is in it. One that ended
+    /// while loading had stopped preloading: it's tried again.
+    pub fn restart(&mut self) -> Result<(), String> {
+        self.spare = None;
+        self.preload = self.preloads;
+        self.preload()
     }
 
     /// A spare started, loading in the background, if there's none.
@@ -1005,6 +1024,49 @@ mod tests {
         assert!(hint(0, false).contains("Shift-PgUp scrolls"));
         assert!(hint(120, false).contains("120 lines up"));
         assert!(hint(120, true).contains("z maximise"));
+    }
+
+    /// Restarting drops the spare (its folder going with it) and starts
+    /// another; after one ended while loading, which stops preloading, it
+    /// tries again. (The "bash" only waits: no profile, no history.)
+    #[test]
+    fn restarting_drops_the_spare_and_starts_another_even_after_one_ended() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let prog = dir.path().join("bash");
+        std::fs::write(&prog, "#!/bin/sh\nexec cat\n").unwrap();
+        std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut shells = Shells::new(
+            prog.to_string_lossy().into_owned(),
+            true,
+            Rect::new(0, 0, 80, 24),
+        );
+        let spare = |shells: &Shells| {
+            let s = shells.spare.as_ref().expect("a spare");
+            (s.id, s.fifo.as_ref().unwrap().1.clone())
+        };
+        shells.preload().unwrap();
+        let (first, folder) = spare(&shells);
+        assert!(folder.is_dir());
+        shells.restart().unwrap();
+        let (second, _) = spare(&shells);
+        assert_ne!(first, second);
+        assert!(!folder.exists(), "the old spare's folder went with it");
+        // as after a spare ended while loading
+        shells.spare = None;
+        shells.preload = false;
+        shells.preload().unwrap();
+        assert!(shells.spare.is_none());
+        shells.restart().unwrap();
+        assert!(shells.spare.is_some());
+        // not preloading at all: nothing started
+        let mut off = Shells::new(
+            prog.to_string_lossy().into_owned(),
+            false,
+            Rect::new(0, 0, 80, 24),
+        );
+        off.restart().unwrap();
+        assert!(off.spare.is_none());
     }
 
     /// On a live terminal: Shift-PgUp scrolls the view back through what

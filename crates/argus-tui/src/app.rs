@@ -199,6 +199,9 @@ pub enum Action {
     /// The shell with the terminal handed over to it, whatever `[ui]
     /// shell_popup` says (`o S`).
     ShellTerminal,
+    /// The shell started ahead for the popup started again, with what's
+    /// changed since (`o R`).
+    RestartShell,
     GitUi,
     Editor,
     Browse,
@@ -616,6 +619,8 @@ pub enum Effect {
         repo: PathBuf,
         key: KeyEvent,
     },
+    /// The shell started ahead dropped, and another started.
+    RestartShell,
     /// Leave the TUI, run a command in a directory, come back.
     Suspend {
         program: String,
@@ -2607,6 +2612,25 @@ impl App {
                 return self.not_applicable(&format!(
                     "{at} is gone: nothing to open there (a worktree's record: prune it from its repo)"
                 ));
+            }
+            RestartShell => {
+                let ui = &self.ws.config.ui;
+                let why_not = if !ui.shell_popup {
+                    Some("the shell isn't opened in a popup ([ui] shell_popup)")
+                } else if !ui.preload_shell {
+                    Some("no shell is started ahead ([ui] preload_shell)")
+                } else if !crate::shell::is_bash(&self.shell_program()) {
+                    Some("only bash is started ahead")
+                } else {
+                    None
+                };
+                if let Some(why) = why_not {
+                    return self.not_applicable(why);
+                }
+                self.info(
+                    "starting the shell ahead again (those open keep theirs: exit for new ones)",
+                );
+                return vec![Effect::RestartShell];
             }
             Shell | ShellTerminal => {
                 let Some(cwd) = self.current().map(|e| e.path.clone()) else {
