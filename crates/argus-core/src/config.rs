@@ -566,6 +566,12 @@ pub struct UiConfig {
     /// read from a copy, kept in a folder only you can read), so its prompt
     /// shows at once; `false` starts it when it's opened.
     pub preload_shell: bool,
+    /// Where the shell popup is, as it was left (`C-]` then arrows resize
+    /// it, Shift-arrows move it, `z` maximises it): its width and height as
+    /// percentages of the screen's, then where it is as percentages of the
+    /// room left (50, the middle); `max ` before it when maximised.
+    #[schemars(example = &"90x85+50+50")]
+    pub shell_popup_place: String,
 }
 
 /// The order repos are listed in ([`UiConfig::sort`]).
@@ -647,6 +653,7 @@ impl Default for UiConfig {
             sort: RepoOrder::Severity,
             shell_popup: true,
             preload_shell: true,
+            shell_popup_place: "90x85+50+50".into(),
         }
     }
 }

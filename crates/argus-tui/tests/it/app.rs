@@ -1552,39 +1552,58 @@ fn shell_and_quit_effects() {
     let p = app.current().unwrap().path.clone();
     assert_eq!(app.on_key(key('!')), vec![Effect::ShowShell { cwd: p }]);
     // (hidden, and the shell gone: nothing to ask about)
-    app.on_key(ctrl(']'));
+    hide_shell(&mut app);
     app.on_msg(Msg::ShellEnded(app.current().unwrap().path.clone()));
     assert_eq!(app.on_key(key('q')), vec![Effect::SaveState, Effect::Quit]);
     assert!(app.quit);
 }
 
+/// The shell popup hidden: `C-]` twice.
+fn hide_shell(app: &mut App) -> Vec<Effect> {
+    assert!(app.on_key(ctrl(']')).is_empty());
+    app.on_key(ctrl(']'))
+}
+
 /// `!` opens the repo's shell in a popup: keys go to it, `q` and `C-c`
-/// too, but `C-]`, which hides it (the shell carrying on), and the repo's
-/// refreshed, as after the terminal's handed over. `!` shows it again.
+/// too, but `C-]`, after which `C-]` again or Esc hides it (the shell
+/// carrying on), and the repo's refreshed, as after the terminal's handed
+/// over. `!` shows it again.
 #[test]
-fn the_shell_popup_takes_the_keys_but_c_bracket_which_hides_it() {
+fn the_shell_popup_takes_the_keys_but_c_bracket_after_which_one_hides_it() {
     let (_sb, mut app) = setup("");
     let p = app.current().unwrap().path.clone();
     assert_eq!(
         app.on_key(key('!')),
         vec![Effect::ShowShell { cwd: p.clone() }]
     );
-    assert!(matches!(&app.mode, Mode::Shell { repo } if *repo == p));
+    assert!(matches!(&app.mode, Mode::Shell { repo, prefixed: false } if *repo == p));
     assert!(app.shells.contains(&p));
-    for k in [key('l'), key('q'), ctrl('c'), code(KeyCode::Enter)] {
-        assert_eq!(
-            app.on_key(k),
-            vec![Effect::ShellKey {
-                repo: p.clone(),
-                key: k
-            }]
-        );
+    let to_shell = |k| {
+        vec![Effect::ShellKey {
+            repo: p.clone(),
+            key: k,
+        }]
+    };
+    for k in [
+        key('l'),
+        key('q'),
+        ctrl('c'),
+        code(KeyCode::Enter),
+        code(KeyCode::Esc),
+    ] {
+        assert_eq!(app.on_key(k), to_shell(k));
     }
     assert!(!app.quit);
     // (a terminal sends C-] as 0x1d, which crossterm reads as C-5)
-    for hide in [ctrl(']'), ctrl('5')] {
+    for (prefix, then) in [
+        (ctrl(']'), ctrl(']')),
+        (ctrl('5'), ctrl('5')),
+        (ctrl(']'), code(KeyCode::Esc)),
+    ] {
+        assert!(app.on_key(prefix).is_empty());
+        assert!(matches!(app.mode, Mode::Shell { prefixed: true, .. }));
         assert_eq!(
-            app.on_key(hide),
+            app.on_key(then),
             vec![Effect::Refresh(app.ws.with_parents(&p))]
         );
         assert!(matches!(app.mode, Mode::Normal));
@@ -1593,6 +1612,46 @@ fn the_shell_popup_takes_the_keys_but_c_bracket_which_hides_it() {
             app.on_key(key('!')),
             vec![Effect::ShowShell { cwd: p.clone() }]
         );
+    }
+    // after C-], a key that isn't the popup's is the shell's
+    app.on_key(ctrl(']'));
+    assert_eq!(app.on_key(key('a')), to_shell(key('a')));
+    assert!(matches!(
+        app.mode,
+        Mode::Shell {
+            prefixed: false,
+            ..
+        }
+    ));
+}
+
+/// After `C-]`, arrows resize the popup, Shift-arrows move it and `z`
+/// maximises it, as often as wanted, each saved as `[ui]
+/// shell_popup_place`; a place that isn't one is taken as the default.
+#[test]
+fn after_c_bracket_the_popup_is_resized_moved_and_maximised_and_saved() {
+    let (_sb, mut app) = setup("[ui]\nshell_popup_place = 'nonsense'\n");
+    assert_eq!(app.shell_place(), argus_tui::shell::Place::default());
+    app.on_key(key('!'));
+    app.on_key(ctrl(']'));
+    let save = |v: &str| {
+        vec![Effect::SaveUi {
+            key: "shell_popup_place",
+            value: v.into(),
+        }]
+    };
+    let shift = |c| KeyEvent::new(c, crossterm::event::KeyModifiers::SHIFT);
+    for (k, place) in [
+        (code(KeyCode::Right), "95x85+50+50"),
+        (code(KeyCode::Up), "95x80+50+50"),
+        (shift(KeyCode::Left), "95x80+40+50"),
+        (shift(KeyCode::Down), "95x80+40+60"),
+        (key('z'), "max 95x80+40+60"),
+        (key('z'), "95x80+40+60"),
+    ] {
+        assert_eq!(app.on_key(k), save(place));
+        assert_eq!(app.ws.config.ui.shell_popup_place, place);
+        assert!(matches!(app.mode, Mode::Shell { prefixed: true, .. }));
     }
 }
 
@@ -1614,7 +1673,7 @@ fn a_shell_ending_closes_its_popup_and_refreshes_its_repo() {
     assert!(matches!(app.mode, Mode::Normal) && app.shells.is_empty());
     // hidden, then ended
     app.on_key(key('!'));
-    app.on_key(ctrl(']'));
+    hide_shell(&mut app);
     assert!(app.on_msg(Msg::ShellEnded(p.clone())).is_empty());
     assert!(matches!(app.mode, Mode::Normal) && app.shells.is_empty());
 }
@@ -1627,12 +1686,12 @@ fn quitting_with_shells_open_asks_first() {
     // one in each of two repos
     let first = app.current().unwrap().display_name();
     app.on_key(key('!'));
-    app.on_key(ctrl(']'));
+    hide_shell(&mut app);
     app.on_key(key('j'));
     let second = app.current().unwrap().display_name();
     assert_ne!(first, second);
     app.on_key(key('!'));
-    app.on_key(ctrl(']'));
+    hide_shell(&mut app);
     assert!(app.on_key(key('q')).is_empty());
     let Mode::Confirm { question, .. } = &app.mode else {
         panic!("not asked");
@@ -1706,7 +1765,7 @@ fn a_question_from_the_background_waits_for_the_shell_popup() {
             "{end}: not replaced"
         );
         match end {
-            "hidden" => drop(app.on_key(ctrl(']'))),
+            "hidden" => drop(hide_shell(&mut app)),
             _ => drop(app.on_msg(Msg::ShellEnded(p))),
         }
         assert!(

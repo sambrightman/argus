@@ -815,10 +815,12 @@ pub enum Mode {
         question: String,
         then: Confirmed,
     },
-    /// The shell popup, `repo`'s shell in it: keys go to it, but for `C-]`,
-    /// which hides it (see [`crate::shell`]).
+    /// The shell popup, `repo`'s shell in it: keys go to it, but for `C-]`
+    /// (see [`crate::shell`]), after which (`prefixed`) the next key hides
+    /// it (`C-]` again, Esc), or moves, resizes or maximises it.
     Shell {
         repo: PathBuf,
+        prefixed: bool,
     },
 }
 
@@ -1582,6 +1584,48 @@ impl App {
         }
     }
 
+    /// A key in the shell popup, `repo`'s shell in it: `C-]` is kept for
+    /// the popup, and after it (`prefixed`) `C-]` or Esc hides it, the shell
+    /// carrying on (what it did may have changed the repo: it's refreshed,
+    /// as after the terminal's handed over); arrows resize it, Shift-arrows
+    /// move it and `z` maximises it, again and again; anything else is the
+    /// shell's, as every other key is.
+    fn shell_key(&mut self, repo: PathBuf, prefixed: bool, k: KeyEvent) -> Vec<Effect> {
+        let set = |app: &mut Self, prefixed| {
+            app.mode = Mode::Shell {
+                repo: repo.clone(),
+                prefixed,
+            }
+        };
+        if !prefixed {
+            if crate::shell::is_prefix(&k) {
+                set(self, true);
+                return vec![];
+            }
+            return vec![Effect::ShellKey { repo, key: k }];
+        }
+        if crate::shell::is_prefix(&k) || k.code == KeyCode::Esc {
+            self.mode = Mode::Normal;
+            return vec![Effect::Refresh(self.ws.with_parents(&repo))];
+        }
+        if let Some(to) = self.shell_place().after(&k) {
+            let value = to.written();
+            self.ws.config.ui.shell_popup_place = value.clone();
+            return vec![Effect::SaveUi {
+                key: "shell_popup_place",
+                value,
+            }];
+        }
+        set(self, false);
+        vec![Effect::ShellKey { repo, key: k }]
+    }
+
+    /// Where the shell popup is (`[ui] shell_popup_place`; as it starts,
+    /// if that isn't a place).
+    pub fn shell_place(&self) -> crate::shell::Place {
+        crate::shell::Place::parse(&self.ws.config.ui.shell_popup_place).unwrap_or_default()
+    }
+
     /// The shell `!` opens: `[tools] shell`, else `$SHELL`, else `sh`.
     pub fn shell_program(&self) -> String {
         (self.ws.config.tools.shell.clone())
@@ -1727,18 +1771,9 @@ impl App {
                 }
                 vec![]
             }
-            Mode::Shell { repo } => {
-                // `C-]` hides it, the shell carrying on; what it did may
-                // have changed the repo, as after the terminal's handed over
-                if crate::shell::hides(&k) {
-                    let repo = repo.clone();
-                    self.mode = Mode::Normal;
-                    return vec![Effect::Refresh(self.ws.with_parents(&repo))];
-                }
-                vec![Effect::ShellKey {
-                    repo: repo.clone(),
-                    key: k,
-                }]
+            Mode::Shell { repo, prefixed } => {
+                let (repo, prefixed) = (repo.clone(), *prefixed);
+                self.shell_key(repo, prefixed, k)
             }
             Mode::Confirm { then, .. } => {
                 let then = then.clone();
@@ -2579,7 +2614,10 @@ impl App {
                 };
                 if matches!(a, Shell) && self.ws.config.ui.shell_popup {
                     self.shells.insert(cwd.clone());
-                    self.mode = Mode::Shell { repo: cwd.clone() };
+                    self.mode = Mode::Shell {
+                        repo: cwd.clone(),
+                        prefixed: false,
+                    };
                     return vec![Effect::ShowShell { cwd }];
                 }
                 return vec![self.shell_in_terminal(cwd)];
@@ -7239,7 +7277,7 @@ impl App {
             Msg::ShellEnded(path) => {
                 self.shells.remove(&path);
                 // (a question waiting is asked then: see on_msg)
-                if matches!(&self.mode, Mode::Shell { repo } if *repo == path) {
+                if matches!(&self.mode, Mode::Shell { repo, .. } if *repo == path) {
                     self.mode = Mode::Normal;
                     return vec![Effect::Refresh(self.ws.with_parents(&path))];
                 }
@@ -7247,7 +7285,7 @@ impl App {
             Msg::ShellFailed { cwd, why } => {
                 // the terminal handed over instead
                 self.shells.remove(&cwd);
-                if matches!(&self.mode, Mode::Shell { repo } if *repo == cwd) {
+                if matches!(&self.mode, Mode::Shell { repo, .. } if *repo == cwd) {
                     self.mode = Mode::Normal;
                 }
                 self.error(format!("shell popup: {why}: in the terminal instead"));

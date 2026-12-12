@@ -544,9 +544,11 @@ proptest! {
             prop_assert!(app.scroll <= app.cursor || app.rows.is_empty());
         }
         // and the app can always get back to normal: Esc, but in the shell
-        // popup (where Esc is the shell's), C-]
-        if matches!(app.mode, Mode::Shell { .. }) {
-            app.on_key(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::CONTROL));
+        // popup (where Esc is the shell's), C-] twice
+        for _ in 0..2 {
+            if matches!(app.mode, Mode::Shell { .. }) {
+                app.on_key(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::CONTROL));
+            }
         }
         for _ in 0..3 {
             app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));

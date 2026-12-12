@@ -143,31 +143,129 @@ pub fn scrolls(k: &KeyEvent, alt_screen: bool) -> Option<Scroll> {
     })
 }
 
-/// What the popup's border says at the bottom: the keys, and how far back
-/// the view is.
-fn hint(up: usize) -> String {
+/// What the popup's border says at the bottom: the keys, how far back the
+/// view is, or, after `C-]`, what the next key does.
+fn hint(up: usize, prefixed: bool) -> String {
+    if prefixed {
+        return " C-] Esc hide · z maximise · arrows size · Shift-arrows move · other keys: the shell's "
+            .into();
+    }
     match up {
-        0 => " Shift-PgUp scrolls · C-] hides ".into(),
-        n => format!(" {n} lines up · Shift-End to the bottom · C-] hides "),
+        0 => " Shift-PgUp scrolls · C-] for more ".into(),
+        n => format!(" {n} lines up · Shift-End to the bottom · C-] for more "),
     }
 }
 
-/// What the key that hides the popup is (`C-]`, telnet's escape). A
+/// Whether `k` is `C-]` (telnet's escape), which the popup keeps for
+/// itself: it hides it, or moves or resizes it (see [`Place::after`]). A
 /// terminal sends it as the byte 0x1d, which crossterm reads as `C-5` (as
 /// xterm's `C-5` sends it too).
-pub fn hides(k: &KeyEvent) -> bool {
+pub fn is_prefix(k: &KeyEvent) -> bool {
     matches!(k.code, KeyCode::Char(']' | '5')) && k.modifiers.contains(KeyModifiers::CONTROL)
 }
 
-/// The popup's area in the screen's.
-pub fn popup_area(screen: Rect) -> Rect {
-    let w = screen.width.saturating_sub(8).max(20).min(screen.width);
-    let h = screen.height.saturating_sub(4).max(6).min(screen.height);
-    Rect {
-        x: screen.x + (screen.width - w) / 2,
-        y: screen.y + (screen.height - h) / 2,
-        width: w,
-        height: h,
+/// Where the popup is (`[ui] shell_popup_place`): its width and height as
+/// percentages of the screen's, where it is as percentages of the room
+/// left (50 is the middle), and whether it's maximised (the size kept for
+/// when it's restored). Written `90x85+50+50`, `max ` before it when
+/// maximised.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Place {
+    pub max: bool,
+    pub width: u8,
+    pub height: u8,
+    pub x: u8,
+    pub y: u8,
+}
+
+impl Default for Place {
+    fn default() -> Self {
+        Place {
+            max: false,
+            width: 90,
+            height: 85,
+            x: 50,
+            y: 50,
+        }
+    }
+}
+
+/// Resized by this much (a percentage of the screen), moved by this much
+/// (of the room left).
+const RESIZE_BY: u8 = 5;
+const MOVE_BY: u8 = 10;
+/// The smallest a popup is made, as a percentage of the screen.
+const SMALLEST: u8 = 20;
+
+impl Place {
+    /// `s` read, if it's a place (see [`Place`]); the numbers kept in range.
+    pub fn parse(s: &str) -> Option<Place> {
+        let (max, rest) = match s.trim().strip_prefix("max ") {
+            Some(rest) => (true, rest.trim()),
+            None => (false, s.trim()),
+        };
+        let (size, at) = rest.split_once('+')?;
+        let (w, h) = size.split_once('x')?;
+        let (x, y) = at.split_once('+')?;
+        // (any number read: kept in range)
+        let n = |s: &str| s.parse::<u16>().ok().map(|v| v.min(100) as u8);
+        Some(Place {
+            max,
+            width: n(w)?.max(SMALLEST),
+            height: n(h)?.max(SMALLEST),
+            x: n(x)?,
+            y: n(y)?,
+        })
+    }
+
+    /// How it's written in the config.
+    pub fn written(&self) -> String {
+        let max = if self.max { "max " } else { "" };
+        format!("{max}{}x{}+{}+{}", self.width, self.height, self.x, self.y)
+    }
+
+    /// The popup's area in `screen`.
+    pub fn area(&self, screen: Rect) -> Rect {
+        if self.max {
+            return screen;
+        }
+        let part = |of: u16, pc: u8| (u32::from(of) * u32::from(pc) / 100) as u16;
+        let w = part(screen.width, self.width).max(20).min(screen.width);
+        let h = part(screen.height, self.height).max(6).min(screen.height);
+        Rect {
+            x: screen.x + part(screen.width - w, self.x),
+            y: screen.y + part(screen.height - h, self.y),
+            width: w,
+            height: h,
+        }
+    }
+
+    /// Where `k` puts it, after `C-]`: arrows make it narrower, wider,
+    /// shorter or taller; with Shift they move it; `z` maximises it or
+    /// restores it. `None` for any other key.
+    pub fn after(&self, k: &KeyEvent) -> Option<Place> {
+        let shift = k.modifiers == KeyModifiers::SHIFT;
+        let plain = k.modifiers.is_empty();
+        let less = |v: u8, by: u8, least: u8| v.saturating_sub(by).max(least);
+        let more = |v: u8, by: u8| v.saturating_add(by).min(100);
+        let mut p = *self;
+        match k.code {
+            KeyCode::Char('z') if plain => p.max = !p.max,
+            KeyCode::Left if plain => p.width = less(p.width, RESIZE_BY, SMALLEST),
+            KeyCode::Right if plain => p.width = more(p.width, RESIZE_BY),
+            KeyCode::Up if plain => p.height = less(p.height, RESIZE_BY, SMALLEST),
+            KeyCode::Down if plain => p.height = more(p.height, RESIZE_BY),
+            KeyCode::Left if shift => p.x = less(p.x, MOVE_BY, 0),
+            KeyCode::Right if shift => p.x = more(p.x, MOVE_BY),
+            KeyCode::Up if shift => p.y = less(p.y, MOVE_BY, 0),
+            KeyCode::Down if shift => p.y = more(p.y, MOVE_BY),
+            _ => return None,
+        }
+        // (resized or moved while maximised: restored, then changed)
+        if !matches!(k.code, KeyCode::Char('z')) {
+            p.max = false;
+        }
+        Some(p)
     }
 }
 
@@ -444,7 +542,7 @@ pub struct Shells {
 impl Shells {
     /// The shells for `program`, a spare started ahead if `preload` (and
     /// it's bash), the popup sized for `screen`.
-    pub fn new(program: String, preload: bool, screen: Rect) -> Self {
+    pub fn new(program: String, preload: bool, popup: Rect) -> Self {
         let (tx, rx) = unbounded();
         let preload = preload && Path::new(&program).file_name().is_some_and(|n| n == "bash");
         Shells {
@@ -455,7 +553,7 @@ impl Shells {
             next: 0,
             tx,
             rx,
-            size: inner(popup_area(screen)),
+            size: inner(popup),
         }
     }
 
@@ -572,9 +670,9 @@ impl Shells {
         }
     }
 
-    /// The popup drawn over `screen` with `path`'s shell, resized to fit.
-    pub fn draw(&mut self, f: &mut Frame, screen: Rect, path: &Path) {
-        let area = popup_area(screen);
+    /// The popup drawn at `area` with `path`'s shell, resized to fit;
+    /// `prefixed`, after `C-]` (the border says what the next key does).
+    pub fn draw(&mut self, f: &mut Frame, area: Rect, path: &Path, prefixed: bool) {
         self.size = inner(area);
         let size = self.size;
         let Some(s) = self.open.get_mut(path) else {
@@ -586,7 +684,7 @@ impl Shells {
         let block = Block::bordered()
             .border_type(BorderType::Rounded)
             .title(title)
-            .title_bottom(hint(s.term.lock().grid().display_offset()));
+            .title_bottom(hint(s.term.lock().grid().display_offset(), prefixed));
         let inside = block.inner(area);
         f.render_widget(block, area);
         let term = s.term.lock();
@@ -784,9 +882,9 @@ mod tests {
         for (key, app, want) in cases {
             assert_eq!(encode(*key, *app).as_deref(), Some(*want), "{key:?}");
         }
-        assert!(hides(&k(KeyCode::Char(']'), ctrl)));
-        assert!(hides(&k(KeyCode::Char('5'), ctrl)));
-        assert!(!hides(&k(KeyCode::Char(']'), none)));
+        assert!(is_prefix(&k(KeyCode::Char(']'), ctrl)));
+        assert!(is_prefix(&k(KeyCode::Char('5'), ctrl)));
+        assert!(!is_prefix(&k(KeyCode::Char(']'), none)));
     }
 
     #[test]
@@ -904,8 +1002,9 @@ mod tests {
             assert_eq!(scrolled(code, shift | KeyModifiers::CONTROL, false), None);
         }
         assert_eq!(scrolled(KeyCode::Up, shift, false), None);
-        assert!(hint(0).contains("Shift-PgUp scrolls"));
-        assert!(hint(120).contains("120 lines up"));
+        assert!(hint(0, false).contains("Shift-PgUp scrolls"));
+        assert!(hint(120, false).contains("120 lines up"));
+        assert!(hint(120, true).contains("z maximise"));
     }
 
     /// On a live terminal: Shift-PgUp scrolls the view back through what
@@ -943,11 +1042,129 @@ mod tests {
     }
 
     #[test]
-    fn the_popup_fits_the_screen_with_a_margin() {
-        let a = popup_area(Rect::new(0, 0, 100, 40));
-        assert_eq!((a.x, a.y, a.width, a.height), (4, 2, 92, 36));
-        assert_eq!(inner(a), (90, 34));
-        let tiny = popup_area(Rect::new(0, 0, 10, 4));
+    fn the_popup_is_where_its_place_says_within_the_screen() {
+        let screen = Rect::new(0, 0, 100, 40);
+        let at = |p: &Place| {
+            let a = p.area(screen);
+            (a.x, a.y, a.width, a.height)
+        };
+        let p = Place::default();
+        assert_eq!(at(&p), (5, 3, 90, 34));
+        assert_eq!(inner(p.area(screen)), (88, 32));
+        // at the left and top, at the right and bottom
+        assert_eq!(at(&Place { x: 0, y: 0, ..p }), (0, 0, 90, 34));
+        assert_eq!(
+            at(&Place {
+                x: 100,
+                y: 100,
+                ..p
+            }),
+            (10, 6, 90, 34)
+        );
+        // maximised: the screen
+        assert_eq!(at(&Place { max: true, ..p }), (0, 0, 100, 40));
+        // never smaller than a usable popup, nor beyond a small screen
+        let tiny = Place {
+            width: 20,
+            height: 20,
+            ..p
+        }
+        .area(Rect::new(0, 0, 10, 4));
         assert!(tiny.width <= 10 && tiny.height <= 4);
+        let least = Place {
+            width: 20,
+            height: 20,
+            ..p
+        }
+        .area(screen);
+        assert_eq!((least.width, least.height), (20, 8));
+    }
+
+    #[test]
+    fn a_place_is_written_and_read_back_and_bad_ones_are_not_places() {
+        let p = Place {
+            max: true,
+            width: 60,
+            height: 70,
+            x: 0,
+            y: 100,
+        };
+        assert_eq!(p.written(), "max 60x70+0+100");
+        assert_eq!(Place::parse(&p.written()), Some(p));
+        assert_eq!(
+            Place::parse(&Place::default().written()),
+            Some(Place::default())
+        );
+        // out of range: kept in range
+        assert_eq!(
+            Place::parse("5x300+200+7"),
+            Some(Place {
+                max: false,
+                width: 20,
+                height: 100,
+                x: 100,
+                y: 7
+            })
+        );
+        for bad in [
+            "",
+            "max",
+            "90x85",
+            "90x85+50",
+            "ax85+50+50",
+            "90x85+50+50+1",
+            "-1x85+50+50",
+        ] {
+            assert_eq!(Place::parse(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn after_c_bracket_arrows_resize_shift_arrows_move_and_z_maximises() {
+        let p = Place::default();
+        let after = |code, m| p.after(&k(code, m));
+        let none = KeyModifiers::NONE;
+        let shift = KeyModifiers::SHIFT;
+        assert_eq!(after(KeyCode::Left, none), Some(Place { width: 85, ..p }));
+        assert_eq!(after(KeyCode::Right, none), Some(Place { width: 95, ..p }));
+        assert_eq!(after(KeyCode::Up, none), Some(Place { height: 80, ..p }));
+        assert_eq!(after(KeyCode::Down, none), Some(Place { height: 90, ..p }));
+        assert_eq!(after(KeyCode::Left, shift), Some(Place { x: 40, ..p }));
+        assert_eq!(after(KeyCode::Right, shift), Some(Place { x: 60, ..p }));
+        assert_eq!(after(KeyCode::Up, shift), Some(Place { y: 40, ..p }));
+        assert_eq!(after(KeyCode::Down, shift), Some(Place { y: 60, ..p }));
+        assert_eq!(
+            after(KeyCode::Char('z'), none),
+            Some(Place { max: true, ..p })
+        );
+        // restored, the size it had
+        let maxed = Place { max: true, ..p };
+        assert_eq!(maxed.after(&k(KeyCode::Char('z'), none)), Some(p));
+        // resized while maximised: restored, and resized
+        assert_eq!(
+            maxed.after(&k(KeyCode::Left, none)),
+            Some(Place { width: 85, ..p })
+        );
+        // at the limits
+        let edge = Place {
+            width: 20,
+            height: 100,
+            x: 0,
+            y: 100,
+            ..p
+        };
+        assert_eq!(edge.after(&k(KeyCode::Left, none)), Some(edge));
+        assert_eq!(edge.after(&k(KeyCode::Down, none)), Some(edge));
+        assert_eq!(edge.after(&k(KeyCode::Left, shift)), Some(edge));
+        assert_eq!(edge.after(&k(KeyCode::Down, shift)), Some(edge));
+        // anything else isn't for the popup
+        for (code, m) in [
+            (KeyCode::Char('a'), none),
+            (KeyCode::Char('z'), shift),
+            (KeyCode::Left, KeyModifiers::CONTROL),
+            (KeyCode::Enter, none),
+        ] {
+            assert_eq!(after(code, m), None, "{code:?} {m:?}");
+        }
     }
 }

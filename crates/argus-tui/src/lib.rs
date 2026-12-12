@@ -105,7 +105,12 @@ pub fn run(mut ws: Workspace, opts: Options) -> Result<(), Error> {
     let mut shells = shell::Shells::new(
         app.shell_program(),
         ui.shell_popup && ui.preload_shell,
-        ratatui::layout::Rect::new(0, 0, screen.width, screen.height),
+        (app.shell_place()).area(ratatui::layout::Rect::new(
+            0,
+            0,
+            screen.width,
+            screen.height,
+        )),
     );
     if let Err(e) = shells.preload() {
         app.report_error(format!("shell: {e}"));
@@ -149,9 +154,10 @@ pub fn run(mut ws: Workspace, opts: Options) -> Result<(), Error> {
                         terminal.draw(|f| {
                             links = ui::draw(f, &mut app, &view);
                             // (nothing is linked under the popup)
-                            if let app::Mode::Shell { repo } = &app.mode {
+                            if let app::Mode::Shell { repo, prefixed } = &app.mode {
                                 links.clear();
-                                shells.draw(f, f.area(), repo);
+                                let area = app.shell_place().area(f.area());
+                                shells.draw(f, area, repo, *prefixed);
                             }
                         })
                     },
@@ -182,7 +188,7 @@ pub fn run(mut ws: Workspace, opts: Options) -> Result<(), Error> {
                 }
             }
             let shown = match &app.mode {
-                app::Mode::Shell { repo } => Some(repo.as_path()),
+                app::Mode::Shell { repo, .. } => Some(repo.as_path()),
                 _ => None,
             };
             let (changed, ended) = shells.pump(shown);
