@@ -196,6 +196,9 @@ pub enum Action {
     Ack,
     ClearTags,
     Shell,
+    /// The shell with the terminal handed over to it, whatever `[ui]
+    /// shell_popup` says (`o S`).
+    ShellTerminal,
     GitUi,
     Editor,
     Browse,
@@ -603,6 +606,16 @@ pub enum Effect {
         /// other remotes' owners.
         owners: Vec<String>,
     },
+    /// Show the shell popup with `cwd`'s shell, started now (or the spare
+    /// woken there) if it has none; [`Msg::ShellFailed`] if it can't be.
+    ShowShell {
+        cwd: PathBuf,
+    },
+    /// A key typed in the shell popup, for `repo`'s shell.
+    ShellKey {
+        repo: PathBuf,
+        key: KeyEvent,
+    },
     /// Leave the TUI, run a command in a directory, come back.
     Suspend {
         program: String,
@@ -736,6 +749,13 @@ pub enum Msg {
         errors: Vec<(String, String)>,
     },
     Suspended(Result<(), String>),
+    /// `repo`'s shell (in the popup, shown or not) ended.
+    ShellEnded(PathBuf),
+    /// The popup's shell couldn't be started for `cwd`, and why.
+    ShellFailed {
+        cwd: PathBuf,
+        why: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -795,6 +815,11 @@ pub enum Mode {
         question: String,
         then: Confirmed,
     },
+    /// The shell popup, `repo`'s shell in it: keys go to it, but for `C-]`,
+    /// which hides it (see [`crate::shell`]).
+    Shell {
+        repo: PathBuf,
+    },
 }
 
 /// Actions that need confirmation, with what they apply to.
@@ -810,6 +835,8 @@ pub enum Confirmed {
     DefaultBranch(PathBuf, argus_core::forge::DefaultChange, Option<Op>),
     /// Move the pull requests numbered into the branch named.
     MovePulls(PathBuf, Vec<u64>, String),
+    /// Quit, ending the shells still open.
+    Quit,
 }
 
 /// What the lines of an open pick list do.
@@ -984,6 +1011,9 @@ pub struct App {
     /// cursor on the repo holding it.
     pub start_in: Option<PathBuf>,
     pub quit: bool,
+    /// The repos with a shell open in the popup, shown or hidden (until
+    /// [`Msg::ShellEnded`]): quitting ends them, so it's asked first.
+    pub shells: BTreeSet<PathBuf>,
     /// When a `g` was pressed that may yet be vi's `gg`: a second within
     /// [`GG_WITHIN`] goes to the top; none, and it refreshes (magit's `g`)
     /// once that's passed ([`Self::tick`]) or another key comes.
@@ -1057,6 +1087,7 @@ impl App {
             notices: vec![],
             start_in: None,
             quit: false,
+            shells: BTreeSet::new(),
             pending_g: None,
         };
         a.rebuild();
@@ -1540,6 +1571,24 @@ impl App {
         }
     }
 
+    /// The shell (`[tools] shell`, else `$SHELL`) run with the terminal
+    /// handed over to it, in `cwd`, as a login shell.
+    fn shell_in_terminal(&self, cwd: PathBuf) -> Effect {
+        Effect::Suspend {
+            program: self.shell_program(),
+            args: vec![],
+            cwd,
+            login_shell: true,
+        }
+    }
+
+    /// The shell `!` opens: `[tools] shell`, else `$SHELL`, else `sh`.
+    pub fn shell_program(&self) -> String {
+        (self.ws.config.tools.shell.clone())
+            .or_else(|| std::env::var("SHELL").ok())
+            .unwrap_or_else(|| "/bin/sh".into())
+    }
+
     fn ask_when_free(&mut self, question: String, then: Confirmed) {
         self.waiting.push_back((question, then));
         self.show_waiting();
@@ -1677,6 +1726,19 @@ impl App {
                     _ => {}
                 }
                 vec![]
+            }
+            Mode::Shell { repo } => {
+                // `C-]` hides it, the shell carrying on; what it did may
+                // have changed the repo, as after the terminal's handed over
+                if crate::shell::hides(&k) {
+                    let repo = repo.clone();
+                    self.mode = Mode::Normal;
+                    return vec![Effect::Refresh(self.ws.with_parents(&repo))];
+                }
+                vec![Effect::ShellKey {
+                    repo: repo.clone(),
+                    key: k,
+                }]
             }
             Mode::Confirm { then, .. } => {
                 let then = then.clone();
@@ -2080,10 +2142,22 @@ impl App {
                     messages: Default::default(),
                 }
             }
-            Quit => {
-                self.quit = true;
-                return vec![Effect::SaveState, Effect::Quit];
+            Quit if !self.shells.is_empty() => {
+                // (they're hung up on: whatever runs in them ends)
+                let names: Vec<String> = self.shells.iter().map(|p| self.name_of(p)).collect();
+                let shells = match names.len() {
+                    1 => "shell".to_string(),
+                    n => format!("{n} shells"),
+                };
+                self.mode = Mode::Confirm {
+                    question: format!(
+                        "Quit, ending the {shells} open in {}?",
+                        fix::list(&names, 3)
+                    ),
+                    then: Confirmed::Quit,
+                };
             }
+            Quit => return self.confirmed(Confirmed::Quit),
             ToggleLog => self.show_log = !self.show_log,
             ToggleAttention => {
                 self.view.attention_only = !self.view.attention_only;
@@ -2490,7 +2564,7 @@ impl App {
                 }
                 return self.flags_changed();
             }
-            Shell | GitUi | Editor if self.current_is_gone() => {
+            Shell | ShellTerminal | GitUi | Editor if self.current_is_gone() => {
                 let at = self
                     .current()
                     .map(|e| argus_core::paths::contract_tilde(&e.path))
@@ -2499,23 +2573,16 @@ impl App {
                     "{at} is gone: nothing to open there (a worktree's record: prune it from its repo)"
                 ));
             }
-            Shell => {
-                if let Some(e) = self.current() {
-                    let shell = self
-                        .ws
-                        .config
-                        .tools
-                        .shell
-                        .clone()
-                        .or_else(|| std::env::var("SHELL").ok())
-                        .unwrap_or_else(|| "/bin/sh".into());
-                    return vec![Effect::Suspend {
-                        program: shell,
-                        args: vec![],
-                        cwd: e.path.clone(),
-                        login_shell: true,
-                    }];
+            Shell | ShellTerminal => {
+                let Some(cwd) = self.current().map(|e| e.path.clone()) else {
+                    return vec![];
+                };
+                if matches!(a, Shell) && self.ws.config.ui.shell_popup {
+                    self.shells.insert(cwd.clone());
+                    self.mode = Mode::Shell { repo: cwd.clone() };
+                    return vec![Effect::ShowShell { cwd }];
                 }
+                return vec![self.shell_in_terminal(cwd)];
             }
             GitUi => {
                 let Some(e) = self.current() else {
@@ -4235,6 +4302,10 @@ impl App {
     /// Carry out a confirmed (or harmless enough) destructive action.
     fn confirmed(&mut self, c: Confirmed) -> Vec<Effect> {
         match c {
+            Confirmed::Quit => {
+                self.quit = true;
+                vec![Effect::SaveState, Effect::Quit]
+            }
             Confirmed::EditAgain => self.editing.iter().map(PatchEdit::open).collect(),
             Confirmed::DefaultBranch(path, change, Some(push)) => {
                 // the change once the push is done (see the job's end)
@@ -7164,6 +7235,23 @@ impl App {
             Msg::Suspended(r) if self.logging_in.is_some() => {
                 let host = self.logging_in.take().unwrap_or_default();
                 return self.logged_in(&host, r);
+            }
+            Msg::ShellEnded(path) => {
+                self.shells.remove(&path);
+                // (a question waiting is asked then: see on_msg)
+                if matches!(&self.mode, Mode::Shell { repo } if *repo == path) {
+                    self.mode = Mode::Normal;
+                    return vec![Effect::Refresh(self.ws.with_parents(&path))];
+                }
+            }
+            Msg::ShellFailed { cwd, why } => {
+                // the terminal handed over instead
+                self.shells.remove(&cwd);
+                if matches!(&self.mode, Mode::Shell { repo } if *repo == cwd) {
+                    self.mode = Mode::Normal;
+                }
+                self.error(format!("shell popup: {why}: in the terminal instead"));
+                return vec![self.shell_in_terminal(cwd)];
             }
             Msg::Suspended(r) => {
                 if let Err(e) = r {

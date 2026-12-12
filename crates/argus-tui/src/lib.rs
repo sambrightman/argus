@@ -96,17 +96,11 @@ pub fn run(mut ws: Workspace, opts: Options) -> Result<(), Error> {
     app.scanning = true;
     rt.exec(&mut app, Effect::Scan);
     // the shell `!` opens in a popup, its startup done ahead (bash's)
-    let program = app
-        .ws
-        .config
-        .tools
-        .shell
-        .clone()
-        .or_else(|| std::env::var("SHELL").ok())
-        .unwrap_or_else(|| "/bin/sh".into());
     let screen = terminal.size()?;
+    let ui = &app.ws.config.ui;
     let mut shells = shell::Shells::new(
-        program,
+        app.shell_program(),
+        ui.shell_popup && ui.preload_shell,
         ratatui::layout::Rect::new(0, 0, screen.width, screen.height),
     );
     if let Err(e) = shells.preload() {
@@ -151,9 +145,9 @@ pub fn run(mut ws: Workspace, opts: Options) -> Result<(), Error> {
                         terminal.draw(|f| {
                             links = ui::draw(f, &mut app, &view);
                             // (nothing is linked under the popup)
-                            if shells.visible() {
+                            if let app::Mode::Shell { repo } = &app.mode {
                                 links.clear();
-                                shells.draw(f, f.area());
+                                shells.draw(f, f.area(), repo);
                             }
                         })
                     },
@@ -168,9 +162,9 @@ pub fn run(mut ws: Workspace, opts: Options) -> Result<(), Error> {
             let wait = wait_for_key(rt.working() || rt.has_results(), busy);
             let wait = app.next_tick(now).map_or(wait, |t| t.min(wait));
             // (a shell's output shows as it comes: nothing wakes the loop)
-            let wait = match shells.visible() {
-                true => wait.min(Duration::from_millis(8)),
-                false => wait,
+            let wait = match app.mode {
+                app::Mode::Shell { .. } => wait.min(Duration::from_millis(8)),
+                _ => wait,
             };
             if event::poll(wait)? {
                 // a resize too
@@ -178,26 +172,20 @@ pub fn run(mut ws: Workspace, opts: Options) -> Result<(), Error> {
                 if let Event::Key(k) = event::read()?
                     && k.kind != KeyEventKind::Release
                 {
-                    if shells.visible() {
-                        shells.key(k);
-                        // hidden: what the shell did may have changed repos
-                        if !shells.visible() {
-                            for e in app.on_msg(Msg::Suspended(Ok(()))) {
-                                left.extend(rt.exec(&mut app, e));
-                            }
-                        }
-                    } else {
-                        for e in app.on_key(k) {
-                            left.extend(rt.exec(&mut app, e));
-                        }
+                    for e in app.on_key(k) {
+                        left.extend(rt.exec(&mut app, e));
                     }
                 }
             }
-            let was_shown = shells.visible();
-            dirty |= shells.pump();
-            // the shell exited: as for one hidden
-            if was_shown && !shells.visible() {
-                for e in app.on_msg(Msg::Suspended(Ok(()))) {
+            let shown = match &app.mode {
+                app::Mode::Shell { repo } => Some(repo.as_path()),
+                _ => None,
+            };
+            let (changed, ended) = shells.pump(shown);
+            dirty |= changed;
+            for path in ended {
+                dirty = true;
+                for e in app.on_msg(Msg::ShellEnded(path)) {
                     left.extend(rt.exec(&mut app, e));
                 }
             }
@@ -209,21 +197,25 @@ pub fn run(mut ws: Workspace, opts: Options) -> Result<(), Error> {
             let (effects, received) = rt.drain(&mut app);
             left.extend(effects);
             dirty |= received;
-            // only suspending is left: it needs the terminal
+            // what's left needs the terminal: the shell popup's, or
+            // suspending
             while let Some(e) = left.pop() {
-                if let Effect::Suspend {
+                if let Effect::ShowShell { cwd } = e {
+                    dirty = true;
+                    if let Err(why) = shells.show(&cwd) {
+                        for e in app.on_msg(Msg::ShellFailed { cwd, why }) {
+                            left.extend(rt.exec(&mut app, e));
+                        }
+                    }
+                } else if let Effect::ShellKey { repo, key } = e {
+                    shells.key(&repo, key);
+                } else if let Effect::Suspend {
                     program,
                     args,
                     cwd,
                     login_shell,
                 } = e
                 {
-                    // the shell: in the popup, not with the terminal
-                    // handed over
-                    if login_shell && args.is_empty() && shells.show(&cwd).is_ok() {
-                        dirty = true;
-                        continue;
-                    }
                     // restore() leaves the cursor hidden: only dropping the
                     // terminal shows it again
                     let _ = terminal.show_cursor();
@@ -918,7 +910,10 @@ impl Runtime {
                     let _ = tx.send(Msg::PullsMoved { path, to, results });
                 });
             }
-            suspend @ Effect::Suspend { .. } => return vec![suspend],
+            // (the run loop's: they need the terminal)
+            e @ (Effect::Suspend { .. } | Effect::ShowShell { .. } | Effect::ShellKey { .. }) => {
+                return vec![e];
+            }
         }
         vec![]
     }

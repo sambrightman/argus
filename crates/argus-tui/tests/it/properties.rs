@@ -543,7 +543,11 @@ proptest! {
             term.draw(|f| drop(ui::draw(f, &mut app, &view))).unwrap();
             prop_assert!(app.scroll <= app.cursor || app.rows.is_empty());
         }
-        // and the app can always get back to normal
+        // and the app can always get back to normal: Esc, but in the shell
+        // popup (where Esc is the shell's), C-]
+        if matches!(app.mode, Mode::Shell { .. }) {
+            app.on_key(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::CONTROL));
+        }
         for _ in 0..3 {
             app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         }

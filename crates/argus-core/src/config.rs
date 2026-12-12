@@ -556,6 +556,16 @@ pub struct UiConfig {
     /// differ from its folder's). Which are listed is the filter's
     /// (`attention_only`); worktrees and submodules stay under their repo.
     pub sort: RepoOrder,
+    /// Open the shell (`!`, `o s`) in a popup over the list, as a terminal
+    /// inside argus; `false` hands the terminal over to it instead, as `o
+    /// S` always does (the popup can't show images, pass a clipboard write
+    /// on, or take every key a terminal can send).
+    pub shell_popup: bool,
+    /// With the popup, start the shell ahead (bash 4.4 and later: its
+    /// login files run in the background when argus starts, its history
+    /// read from a copy, kept in a folder only you can read), so its prompt
+    /// shows at once; `false` starts it when it's opened.
+    pub preload_shell: bool,
 }
 
 /// The order repos are listed in ([`UiConfig::sort`]).
@@ -635,6 +645,8 @@ impl Default for UiConfig {
             refine: Refine::All,
             forge_info: true,
             sort: RepoOrder::Severity,
+            shell_popup: true,
+            preload_shell: true,
         }
     }
 }

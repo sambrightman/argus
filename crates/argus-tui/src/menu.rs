@@ -315,6 +315,11 @@ impl MenuId {
                 "Open",
                 vec![
                     item('s', "shell in repo", Action::Shell),
+                    item(
+                        'S',
+                        "shell, the terminal handed over",
+                        Action::ShellTerminal,
+                    ),
                     item('g', "git UI (tools.git_ui)", Action::GitUi),
                     item('e', "editor", Action::Editor),
                     item('w', "forge page in browser", Action::Browse),

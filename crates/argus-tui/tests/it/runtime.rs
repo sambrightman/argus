@@ -571,10 +571,23 @@ fn urls_are_handed_to_the_opener() {
 fn suspending_comes_back_to_the_caller() {
     let (_sb, mut app, mut rt) = setup("");
     select(&mut app, "acme/clean");
-    let fx = app.act(Action::Shell);
+    // (the terminal handed over; and the popup's effects, which need the
+    // terminal too)
+    let fx = app.act(Action::ShellTerminal);
     assert!(matches!(fx.as_slice(), [Effect::Suspend { .. }]), "{fx:?}");
     let left = rt.exec(&mut app, fx.into_iter().next().unwrap());
     assert!(matches!(left.as_slice(), [Effect::Suspend { .. }]));
+    let fx = app.act(Action::Shell);
+    assert!(
+        matches!(fx.as_slice(), [Effect::ShowShell { .. }]),
+        "{fx:?}"
+    );
+    let left = rt.exec(&mut app, fx.into_iter().next().unwrap());
+    assert!(matches!(left.as_slice(), [Effect::ShowShell { .. }]));
+    let k = crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Char('l'));
+    let fx = app.on_key(k);
+    let left = rt.exec(&mut app, fx.into_iter().next().unwrap());
+    assert!(matches!(left.as_slice(), [Effect::ShellKey { .. }]));
 }
 
 #[test]

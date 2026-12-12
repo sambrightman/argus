@@ -370,8 +370,6 @@ pub struct Shells {
     preload: bool,
     spare: Option<Shell>,
     open: HashMap<PathBuf, Shell>,
-    /// The repo whose shell is in the popup.
-    pub shown: Option<PathBuf>,
     next: u64,
     tx: Sender<(u64, Event)>,
     rx: Receiver<(u64, Event)>,
@@ -380,24 +378,21 @@ pub struct Shells {
 }
 
 impl Shells {
-    pub fn new(program: String, screen: Rect) -> Self {
+    /// The shells for `program`, a spare started ahead if `preload` (and
+    /// it's bash), the popup sized for `screen`.
+    pub fn new(program: String, preload: bool, screen: Rect) -> Self {
         let (tx, rx) = unbounded();
-        let preload = Path::new(&program).file_name().is_some_and(|n| n == "bash");
+        let preload = preload && Path::new(&program).file_name().is_some_and(|n| n == "bash");
         Shells {
             program,
             preload,
             spare: None,
             open: HashMap::new(),
-            shown: None,
             next: 0,
             tx,
             rx,
             size: inner(popup_area(screen)),
         }
-    }
-
-    pub fn visible(&self) -> bool {
-        self.shown.is_some()
     }
 
     /// A spare started, loading in the background, if there's none.
@@ -418,9 +413,9 @@ impl Shells {
         Ok(())
     }
 
-    /// The popup shown, with `cwd`'s shell: the one started there before,
-    /// or the spare woken there (another spare loading after it), or a
-    /// shell started there now.
+    /// `cwd`'s shell, to show: the one started there before, or the spare
+    /// woken there (another spare loading after it), or a shell started
+    /// there now.
     pub fn show(&mut self, cwd: &Path) -> Result<(), String> {
         if !self.open.contains_key(cwd) {
             let shell = match self.spare.take() {
@@ -437,14 +432,16 @@ impl Shells {
             self.open.insert(cwd.to_path_buf(), shell);
             self.preload()?;
         }
-        self.shown = Some(cwd.to_path_buf());
         Ok(())
     }
 
-    /// What the shells' terminals said, handled: whether the popup needs
-    /// drawing again.
-    pub fn pump(&mut self) -> bool {
+    /// What the shells' terminals said, handled: whether the popup (with
+    /// `shown`'s shell) needs drawing again, and the repos whose shells
+    /// ended.
+    pub fn pump(&mut self, shown: Option<&Path>) -> (bool, Vec<PathBuf>) {
         let mut dirty = false;
+        let mut ended = vec![];
+        let shown = shown.and_then(|p| self.open.get(p)).map(|s| s.id);
         while let Ok((id, e)) = self.rx.try_recv() {
             let shell = self
                 .open
@@ -453,7 +450,7 @@ impl Shells {
                 .find(|s| s.id == id);
             match e {
                 Event::Wakeup | Event::MouseCursorDirty | Event::CursorBlinkingChange => {
-                    dirty |= self.is_shown(id);
+                    dirty |= shown == Some(id);
                     if let Some(s) = self.open.values_mut().find(|s| s.id == id) {
                         s.tidy();
                     }
@@ -469,43 +466,31 @@ impl Shells {
                     }
                 }
                 Event::ChildExit(_) | Event::Exit => {
-                    dirty |= self.is_shown(id);
-                    self.open.retain(|_, s| s.id != id);
+                    dirty |= shown == Some(id);
+                    let gone: Vec<PathBuf> = (self.open.iter())
+                        .filter(|(_, s)| s.id == id)
+                        .map(|(p, _)| p.clone())
+                        .collect();
+                    for p in gone {
+                        self.open.remove(&p);
+                        ended.push(p);
+                    }
                     if self.spare.as_ref().is_some_and(|s| s.id == id) {
                         // (a spare that ended while loading isn't started
                         // again: its startup files would end it again)
                         self.spare = None;
                         self.preload = false;
                     }
-                    if self
-                        .shown
-                        .as_ref()
-                        .is_some_and(|p| !self.open.contains_key(p))
-                    {
-                        self.shown = None;
-                    }
                 }
                 _ => {}
             }
         }
-        dirty
+        (dirty, ended)
     }
 
-    fn is_shown(&self, id: u64) -> bool {
-        self.shown
-            .as_ref()
-            .and_then(|p| self.open.get(p))
-            .is_some_and(|s| s.id == id)
-    }
-
-    /// A key typed with the popup up: `C-]` hides it, the rest go to the
-    /// shell.
-    pub fn key(&mut self, k: KeyEvent) {
-        if hides(&k) {
-            self.shown = None;
-            return;
-        }
-        let Some(s) = self.shown.as_ref().and_then(|p| self.open.get(p)) else {
+    /// A key typed in the popup, for `repo`'s shell.
+    pub fn key(&mut self, repo: &Path, k: KeyEvent) {
+        let Some(s) = self.open.get(repo) else {
             return;
         };
         let app_cursor = s.term.lock().mode().contains(TermMode::APP_CURSOR);
@@ -514,20 +499,17 @@ impl Shells {
         }
     }
 
-    /// The popup drawn over `screen`, the shell resized to fit it.
-    pub fn draw(&mut self, f: &mut Frame, screen: Rect) {
+    /// The popup drawn over `screen` with `path`'s shell, resized to fit.
+    pub fn draw(&mut self, f: &mut Frame, screen: Rect, path: &Path) {
         let area = popup_area(screen);
         self.size = inner(area);
         let size = self.size;
-        let Some(path) = self.shown.clone() else {
-            return;
-        };
-        let Some(s) = self.open.get_mut(&path) else {
+        let Some(s) = self.open.get_mut(path) else {
             return;
         };
         s.resize(size);
         f.render_widget(Clear, area);
-        let title = format!(" {} ", argus_core::paths::contract_tilde(&path));
+        let title = format!(" {} ", argus_core::paths::contract_tilde(path));
         let block = Block::bordered()
             .border_type(BorderType::Rounded)
             .title(title)

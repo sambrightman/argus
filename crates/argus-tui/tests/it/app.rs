@@ -1550,16 +1550,170 @@ fn cursor_on_detail(app: &mut App, repo: &str, text: &str) {
 fn shell_and_quit_effects() {
     let (_sb, mut app) = setup("");
     let p = app.current().unwrap().path.clone();
-    match app.on_key(key('!')).as_slice() {
-        [
-            Effect::Suspend {
-                cwd, login_shell, ..
-            },
-        ] => assert!(cwd == &p && *login_shell),
-        other => panic!("{other:?}"),
-    }
+    assert_eq!(app.on_key(key('!')), vec![Effect::ShowShell { cwd: p }]);
+    // (hidden, and the shell gone: nothing to ask about)
+    app.on_key(ctrl(']'));
+    app.on_msg(Msg::ShellEnded(app.current().unwrap().path.clone()));
     assert_eq!(app.on_key(key('q')), vec![Effect::SaveState, Effect::Quit]);
     assert!(app.quit);
+}
+
+/// `!` opens the repo's shell in a popup: keys go to it, `q` and `C-c`
+/// too, but `C-]`, which hides it (the shell carrying on), and the repo's
+/// refreshed, as after the terminal's handed over. `!` shows it again.
+#[test]
+fn the_shell_popup_takes_the_keys_but_c_bracket_which_hides_it() {
+    let (_sb, mut app) = setup("");
+    let p = app.current().unwrap().path.clone();
+    assert_eq!(
+        app.on_key(key('!')),
+        vec![Effect::ShowShell { cwd: p.clone() }]
+    );
+    assert!(matches!(&app.mode, Mode::Shell { repo } if *repo == p));
+    assert!(app.shells.contains(&p));
+    for k in [key('l'), key('q'), ctrl('c'), code(KeyCode::Enter)] {
+        assert_eq!(
+            app.on_key(k),
+            vec![Effect::ShellKey {
+                repo: p.clone(),
+                key: k
+            }]
+        );
+    }
+    assert!(!app.quit);
+    // (a terminal sends C-] as 0x1d, which crossterm reads as C-5)
+    for hide in [ctrl(']'), ctrl('5')] {
+        assert_eq!(
+            app.on_key(hide),
+            vec![Effect::Refresh(app.ws.with_parents(&p))]
+        );
+        assert!(matches!(app.mode, Mode::Normal));
+        assert!(app.shells.contains(&p), "hidden, not ended");
+        assert_eq!(
+            app.on_key(key('!')),
+            vec![Effect::ShowShell { cwd: p.clone() }]
+        );
+    }
+}
+
+/// A shell that ends closes the popup if it's the one shown, and its repo
+/// is refreshed; another's ending, or this one's while hidden, changes
+/// nothing on screen.
+#[test]
+fn a_shell_ending_closes_its_popup_and_refreshes_its_repo() {
+    let (sb, mut app) = setup("");
+    let p = app.current().unwrap().path.clone();
+    let other = sb.path("dev/elsewhere");
+    app.on_key(key('!'));
+    assert!(app.on_msg(Msg::ShellEnded(other)).is_empty());
+    assert!(matches!(app.mode, Mode::Shell { .. }));
+    assert_eq!(
+        app.on_msg(Msg::ShellEnded(p.clone())),
+        vec![Effect::Refresh(app.ws.with_parents(&p))]
+    );
+    assert!(matches!(app.mode, Mode::Normal) && app.shells.is_empty());
+    // hidden, then ended
+    app.on_key(key('!'));
+    app.on_key(ctrl(']'));
+    assert!(app.on_msg(Msg::ShellEnded(p.clone())).is_empty());
+    assert!(matches!(app.mode, Mode::Normal) && app.shells.is_empty());
+}
+
+/// Quitting hangs up on the shells still open, whatever runs in them, so
+/// it's asked first: no keeps them, yes quits.
+#[test]
+fn quitting_with_shells_open_asks_first() {
+    let (_sb, mut app) = setup("");
+    // one in each of two repos
+    let first = app.current().unwrap().display_name();
+    app.on_key(key('!'));
+    app.on_key(ctrl(']'));
+    app.on_key(key('j'));
+    let second = app.current().unwrap().display_name();
+    assert_ne!(first, second);
+    app.on_key(key('!'));
+    app.on_key(ctrl(']'));
+    assert!(app.on_key(key('q')).is_empty());
+    let Mode::Confirm { question, .. } = &app.mode else {
+        panic!("not asked");
+    };
+    assert!(
+        question.contains("ending the 2 shells open in "),
+        "{question}"
+    );
+    assert!(
+        question.contains(&first) && question.contains(&second),
+        "{question}"
+    );
+    assert!(app.on_key(key('n')).is_empty());
+    assert!(!app.quit && !app.shells.is_empty());
+    app.on_key(key('q'));
+    assert_eq!(app.on_key(key('y')), vec![Effect::SaveState, Effect::Quit]);
+    assert!(app.quit);
+}
+
+/// The terminal's handed over to the shell (as before the popup) with `o
+/// S`, with `[ui] shell_popup = false`, and when the popup's shell can't be
+/// started, saying why.
+#[test]
+fn the_terminal_is_handed_over_when_asked_set_or_the_popup_fails() {
+    let in_terminal = |fx: &[Effect], p: &std::path::Path| matches!(fx, [Effect::Suspend { cwd, login_shell: true, args, .. }] if cwd == p && args.is_empty());
+    let (_sb, mut app) = setup("");
+    let p = app.current().unwrap().path.clone();
+    let fx = app.act(Action::ShellTerminal);
+    assert!(in_terminal(&fx, &p), "{fx:?}");
+    assert!(app.shells.is_empty());
+    app.on_key(key('!'));
+    let fx = app.on_msg(Msg::ShellFailed {
+        cwd: p.clone(),
+        why: "no pty".into(),
+    });
+    assert!(in_terminal(&fx, &p), "{fx:?}");
+    assert!(matches!(app.mode, Mode::Normal) && app.shells.is_empty());
+    let (msg, error) = app.message.clone().unwrap();
+    assert!(error && msg.contains("no pty"), "{msg}");
+    let (_sb, mut app) = setup("[ui]\nshell_popup = false\n");
+    let p = app.current().unwrap().path.clone();
+    let fx = app.on_key(key('!'));
+    assert!(in_terminal(&fx, &p), "{fx:?}");
+}
+
+/// A question from the background waits while the popup's up (its keys
+/// are the shell's), and is asked once it's hidden or its shell ends.
+#[test]
+fn a_question_from_the_background_waits_for_the_shell_popup() {
+    use argus_core::identity::RepoId;
+    use argus_core::pull::{Orphan, OrphanState, PullPlan};
+    for end in ["hidden", "ended"] {
+        let (sb, mut app) = setup("[tags.pull]\nrepos = ['acme/dirty']\n");
+        let p = app.current().unwrap().path.clone();
+        app.on_key(key('!'));
+        app.on_msg(Msg::PullPlanned {
+            tracks: argus_core::State::default(),
+            plan: PullPlan {
+                orphans: vec![Orphan {
+                    path: sb.path("dev/dirty"),
+                    id: RepoId::new("github.com", "acme", "dirty"),
+                    forge: "github".into(),
+                    state: OrphanState::Renamed(RepoId::new("github.com", "other", "fresh")),
+                }],
+                ..Default::default()
+            },
+            errors: vec![],
+        });
+        assert!(
+            matches!(app.mode, Mode::Shell { .. }),
+            "{end}: not replaced"
+        );
+        match end {
+            "hidden" => drop(app.on_key(ctrl(']'))),
+            _ => drop(app.on_msg(Msg::ShellEnded(p))),
+        }
+        assert!(
+            matches!(&app.mode, Mode::Confirm { question, .. } if question.starts_with("acme/dirty is now")),
+            "{end}: not asked"
+        );
+    }
 }
 
 #[test]
@@ -13849,12 +14003,19 @@ fn nothing_opens_in_a_gone_worktree() {
         .iter()
         .position(|r| matches!(r, Row::Repo(i) if app.ws.entries[*i].path == wt))
         .unwrap_or_else(|| panic!("{:?}", names(&app)));
-    for a in [Action::Shell, Action::Editor, Action::GitUi] {
+    for a in [
+        Action::Shell,
+        Action::ShellTerminal,
+        Action::Editor,
+        Action::GitUi,
+    ] {
         let fx = app.act(a);
         assert!(
-            !fx.iter().any(|e| matches!(e, Effect::Suspend { .. })),
+            !fx.iter()
+                .any(|e| matches!(e, Effect::Suspend { .. } | Effect::ShowShell { .. })),
             "{fx:?}"
         );
+        assert!(matches!(app.mode, Mode::Normal));
         let said = &app.message.as_ref().unwrap().0;
         assert!(said.contains("is gone"), "{said}");
     }
@@ -13862,7 +14023,7 @@ fn nothing_opens_in_a_gone_worktree() {
     app.cursor = 0;
     assert!(matches!(
         app.act(Action::Shell).as_slice(),
-        [Effect::Suspend { .. }]
+        [Effect::ShowShell { .. }]
     ));
 }
 
