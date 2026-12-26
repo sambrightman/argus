@@ -25,7 +25,7 @@ jiff = "1.0.2"
 mimalloc = { version = "0.1.52", optional = true }
 serde = "1.0.229"
 serde_json = "1.0.154"
-tikv-jemallocator = { version = "0.7.0", optional = true }
+tikv-jemallocator = { version = "0.8.0", optional = true }
 unicode-width = "0.2.3"
 
 [dev-dependencies]
