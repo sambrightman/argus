@@ -1,0 +1,48 @@
+name: Retry
+
+# GitHub sometimes has no Mac free, and gives up on a job after about 15 minutes. This runs the failed jobs again
+# straight away, up to three times. Only for that reason: a run whose jobs all got a machine is left alone.
+on:
+  workflow_run: # zizmor: ignore[dangerous-triggers] nothing from the run is downloaded or run here
+    workflows: [Mutants, CI]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  retry:
+    # The first attempt only: the loop below does the rest
+    if: github.event.workflow_run.conclusion != 'success' && github.event.workflow_run.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    permissions:
+      actions: write # to run the jobs again
+      checks: read # why a job stopped
+    steps:
+      - name: Retry jobs that got no machine
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN: ${{ github.event.workflow_run.id }}
+        run: |
+          no_machine() {
+            local jobs why
+            jobs=$(gh api "repos/$GH_REPO/actions/runs/$RUN/jobs?per_page=100" \
+              --jq '.jobs[] | select(.conclusion == "cancelled" and .runner_id == 0) | .id') || exit 1
+            for job in $jobs; do
+              why=$(gh api "repos/$GH_REPO/check-runs/$job/annotations" --jq '.[].message') || exit 1
+              if [[ $why == *"not acquired by Runner"* ]]; then return 0; fi
+            done
+            return 1
+          }
+          for try in 1 2 3; do
+            if ! no_machine; then
+              echo "No job is missing a machine."
+              exit 0
+            fi
+            echo "Try $try of 3"
+            gh run rerun "$RUN" --failed
+            sleep 60
+            until [ "$(gh run view "$RUN" --json status --jq .status || true)" = completed ]; do sleep 60; done
+          done
+          if no_machine; then echo "::warning::Still no machine after three tries"; fi
